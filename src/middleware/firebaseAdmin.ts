@@ -126,14 +126,21 @@ const hasAnyRole = (token: DecodedFirebaseToken, roles: string[]): boolean => {
 /*                       PATH CLASSIFICATION  (NEW)                           */
 /* -------------------------------------------------------------------------- */
 //
-// When `verifyFirebaseToken` is mounted as `app.use('/api', adminAuth)` in
-// server.ts, it runs for every `/api/*` request that isn't already handled
-// by a router above it. Historically it forced an admin lookup on *every*
-// such request, which is why passenger wallet calls surfaced
-// "No admin account is associated…".
+// Role classification for the auth middleware.
 //
-// We now classify paths: admin-only paths keep the old strict behaviour;
-// everything else resolves admin → passenger → driver.
+// `verifyFirebaseToken` is mounted in server.ts on several admin-only
+// prefixes (/api/admin, /api/stats, /api/finance, /api/settings,
+// /api/rickshaws). Passenger and driver routes are handled by their own
+// routers BEFORE those mounts and therefore normally never reach this
+// middleware.
+//
+// The classifications below exist for two reasons:
+//   1. Defense-in-depth — if a future change accidentally mounts
+//      `verifyFirebaseToken` on the bare `/api` prefix again, passenger
+//      and driver paths must NOT be treated as admin-only.
+//   2. Correctness for any code path that legitimately needs to verify
+//      a token on a passenger/driver route and enrich the request with
+//      the resolved role (e.g. `req.passenger` / `req.driver`).
 
 const PUBLIC_ADMIN_PATHS = new Set<string>([
     // These are mounted BEFORE adminAuth in server.ts and never reach it,
@@ -165,12 +172,38 @@ const fullPathOf = (req: Request): string => {
 };
 
 const isAdminOnlyPath = (fullPath: string): boolean => {
-    if (PUBLIC_ADMIN_PATHS.has(fullPath)) return false;
-    if (ADMIN_ONLY_EXACT_PATHS.has(fullPath)) return true;
+    // ────────────────────────────────────────────────────────────────
+    // HARD EXCLUSIONS (defense-in-depth)
+    //
+    // Passenger and driver endpoints are role-scoped, never admin-scoped.
+    // By returning false here, we guarantee that even if this middleware
+    // is ever (re-)mounted on a broad prefix such as `/api`, passenger
+    // wallet creation (POST /api/passengers/wallet), driver routes, and
+    // ride actions can never be misclassified as admin-only requests.
+    //
+    // This prevents regressions of the "ADMIN_NOT_FOUND" bug where a
+    // passenger tried to create a wallet and was rejected because no
+    // admin row existed for their Firebase UID.
+    // ────────────────────────────────────────────────────────────────
+    if (fullPath === '/api/passengers' || fullPath.startsWith('/api/passengers/')) {
+        return false;
+    }
+    if (fullPath === '/api/drivers' || fullPath.startsWith('/api/drivers/')) {
+        return false;
+    }
+    if (fullPath === '/api/rides' || fullPath.startsWith('/api/rides/')) {
+        return false;
+    }
 
-    // Every /api/admin/* endpoint except the public bootstrap ones requires
-    // an admin. Covers /api/admin/me, /api/admin/drivers, /api/admin/drivers/:id,
-    // /api/admin/drivers/:id/approve, /api/admin/passengers, etc.
+    // ────────────────────────────────────────────────────────────────
+    // Public admin bootstrap endpoints — no auth required.
+    // ────────────────────────────────────────────────────────────────
+    if (PUBLIC_ADMIN_PATHS.has(fullPath)) return false;
+
+    // ────────────────────────────────────────────────────────────────
+    // Genuine admin-only paths.
+    // ────────────────────────────────────────────────────────────────
+    if (ADMIN_ONLY_EXACT_PATHS.has(fullPath)) return true;
     if (fullPath.startsWith('/api/admin/')) return true;
 
     return false;
@@ -325,13 +358,14 @@ const lookupDriver = async (uid: string): Promise<DriverUser | null> => {
 /*                          Token verification                                */
 /* -------------------------------------------------------------------------- */
 //
-// Path-aware now:
+// Path-aware:
 //   • admin-only path   → strict admin enforcement (original behaviour)
 //   • any other path    → resolves admin / passenger / driver
 //
 // All original exports keep the same signature and semantics on admin
-// paths, so `app.use('/api', adminAuth)` in server.ts continues to guard
-// every admin endpoint without any code change elsewhere.
+// paths, so `app.use('/api/admin', adminAuth)` (and the other admin
+// prefix mounts in server.ts) continues to guard every admin endpoint
+// without any code change elsewhere.
 
 export const verifyFirebaseToken = async (
     req: AuthenticatedRequest,

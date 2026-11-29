@@ -470,13 +470,40 @@ app.post(
 |--------------------------------------------------------------------------
 | ADMIN AUTHENTICATION
 |--------------------------------------------------------------------------
-| ⭐ CHANGED: scope auth to /api only.
-| Everything below this line is an API route that requires a Firebase
-| token + admin record. Non-API requests (the SPA) are NOT intercepted,
-| so the SPA fallback further down works without an auth token.
+| ⭐ CHANGED (2024): adminAuth is NO LONGER mounted on the /api catch-all
+| prefix. It is scoped only to genuine admin-only route groups.
+|
+| Rationale:
+|   Previously, `app.use('/api', adminAuth)` forced every request that
+|   did not match a route above it to be evaluated as an admin request.
+|   Passenger wallet creation (POST /api/passengers/wallet) was therefore
+|   rejected with 403 { code: "ADMIN_NOT_FOUND" } because the caller had
+|   no row in public.admins.
+|
+| Now each admin-only route group is explicitly protected:
+|   • /api/admin/*      (public bootstrap routes above are excluded)
+|   • /api/stats
+|   • /api/finance
+|   • /api/settings
+|   • /api/rickshaws
+|
+| Everything else (passengers, drivers, rides, notifications, maps, …)
+| is handled by its own router BEFORE this point and never reaches
+| adminAuth. If a passenger/driver route is ever missing, the request
+| falls through to the JSON 404 handler instead of being misclassified
+| as an admin call.
 */
 
-app.use('/api', adminAuth);   // ⭐ CHANGED from: app.use(adminAuth);
+// Protect the remaining /api/admin/* routes (public bootstrap routes
+// /api/admin/exists and /api/admin/create are already registered above
+// and are therefore not affected by this mount).
+app.use('/api/admin', adminAuth);
+
+// Protect a small allow-list of admin-only top-level resources.
+app.use('/api/stats', adminAuth);
+app.use('/api/finance', adminAuth);
+app.use('/api/settings', adminAuth);
+app.use('/api/rickshaws', adminAuth);
 
 /*
 |--------------------------------------------------------------------------
