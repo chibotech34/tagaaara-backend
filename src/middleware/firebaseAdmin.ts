@@ -1,6 +1,11 @@
+// src/middleware/firebaseAdmin.ts
 import { Request, Response, NextFunction } from 'express';
 import { firebaseAuth } from '../config/firebase';
 import pool from '../config/database';
+
+/* -------------------------------------------------------------------------- */
+/*                                 TYPES                                      */
+/* -------------------------------------------------------------------------- */
 
 export interface DecodedFirebaseToken {
     uid: string;
@@ -24,11 +29,57 @@ export interface AdminUser {
     account_status: string;
     role: string;
     created_at: string;
+    [key: string]: unknown;
 }
+
+/**
+ * NEW: The passenger row that `verifyFirebaseToken` attaches when the
+ * caller is a passenger. Handlers on passenger routes should read from
+ * `req.passenger` (NOT `req.adminUser`).
+ */
+export interface PassengerUser {
+    id: number;
+    firebase_uid: string;
+    full_name: string | null;
+    phone: string | null;
+    email: string | null;
+    account_status: string | null;
+    mobile_money_number: string | null;
+    profile_photo_url: string | null;
+    [key: string]: unknown;
+}
+
+/**
+ * NEW: The driver row that `verifyFirebaseToken` attaches when the
+ * caller is a driver. Handlers on driver routes should read from
+ * `req.driver` (NOT `req.adminUser`).
+ */
+export interface DriverUser {
+    id: number;
+    firebase_uid: string;
+    full_name: string | null;
+    phone: string | null;
+    email: string | null;
+    status: string | null;
+    is_online: boolean | null;
+    is_available: boolean | null;
+    registration_number: string | null;
+    account_status?: string | null;
+    [key: string]: unknown;
+}
+
+/** NEW: Which role the middleware resolved for this request. */
+export type AuthRole = 'admin' | 'passenger' | 'driver';
 
 export interface AuthenticatedRequest extends Request {
     decodedToken?: DecodedFirebaseToken;
     adminUser?: AdminUser;
+    /** NEW: set when the caller is a passenger (on non-admin paths). */
+    passenger?: PassengerUser;
+    /** NEW: set when the caller is a driver (on non-admin paths). */
+    driver?: DriverUser;
+    /** NEW: which of the three roles was resolved. */
+    authRole?: AuthRole;
 }
 
 /* -------------------------------------------------------------------------- */
@@ -72,14 +123,222 @@ const hasAnyRole = (token: DecodedFirebaseToken, roles: string[]): boolean => {
 };
 
 /* -------------------------------------------------------------------------- */
+/*                       PATH CLASSIFICATION  (NEW)                           */
+/* -------------------------------------------------------------------------- */
+//
+// When `verifyFirebaseToken` is mounted as `app.use('/api', adminAuth)` in
+// server.ts, it runs for every `/api/*` request that isn't already handled
+// by a router above it. Historically it forced an admin lookup on *every*
+// such request, which is why passenger wallet calls surfaced
+// "No admin account is associated…".
+//
+// We now classify paths: admin-only paths keep the old strict behaviour;
+// everything else resolves admin → passenger → driver.
+
+const PUBLIC_ADMIN_PATHS = new Set<string>([
+    // These are mounted BEFORE adminAuth in server.ts and never reach it,
+    // but listed here for completeness / safety.
+    '/api/admin/exists',
+    '/api/admin/create',
+]);
+
+const ADMIN_ONLY_EXACT_PATHS = new Set<string>([
+    '/api/stats',
+    '/api/finance',
+    '/api/settings',
+    '/api/rickshaws',
+]);
+
+/**
+ * Reconstruct the full request path regardless of how the middleware
+ * was mounted (app.use('/api', …) vs router-level route middleware).
+ * `req.originalUrl` is the only Express property that is never rewritten,
+ * so it is the safest source of truth.
+ */
+const fullPathOf = (req: Request): string => {
+    const raw =
+        req.originalUrl ||
+        `${req.baseUrl ?? ''}${req.path ?? ''}`;
+
+    const withoutQuery = raw.split('?')[0] ?? raw;
+    return withoutQuery.replace(/\/{2,}/g, '/');
+};
+
+const isAdminOnlyPath = (fullPath: string): boolean => {
+    if (PUBLIC_ADMIN_PATHS.has(fullPath)) return false;
+    if (ADMIN_ONLY_EXACT_PATHS.has(fullPath)) return true;
+
+    // Every /api/admin/* endpoint except the public bootstrap ones requires
+    // an admin. Covers /api/admin/me, /api/admin/drivers, /api/admin/drivers/:id,
+    // /api/admin/drivers/:id/approve, /api/admin/passengers, etc.
+    if (fullPath.startsWith('/api/admin/')) return true;
+
+    return false;
+};
+
+/* -------------------------------------------------------------------------- */
+/*                    Token verification primitive (NEW)                      */
+/* -------------------------------------------------------------------------- */
+//
+// Extracted so the same primitive can be reused by verifyFirebaseToken
+// and any future role-specific middleware without duplicating error
+// mapping. Purely internal.
+
+interface VerifyFailure {
+    status: number;
+    code: string;
+    message: string;
+}
+
+const verifyFirebaseIdToken = async (
+    token: string,
+): Promise<
+    | { ok: true; decoded: DecodedFirebaseToken }
+    | { ok: false; failure: VerifyFailure }
+> => {
+    try {
+        const verified = await firebaseAuth.verifyIdToken(token, true);
+        return {
+            ok: true,
+            decoded: { ...(verified as unknown as DecodedFirebaseToken) },
+        };
+    } catch (error: unknown) {
+        console.error('❌ Firebase token verification failed:', error);
+
+        const fe = error as { code?: string };
+
+        if (fe.code === 'auth/id-token-expired') {
+            return {
+                ok: false,
+                failure: {
+                    status: 401,
+                    code: 'AUTH_TOKEN_EXPIRED',
+                    message: 'Firebase ID token expired.',
+                },
+            };
+        }
+
+        if (fe.code === 'auth/id-token-revoked') {
+            return {
+                ok: false,
+                failure: {
+                    status: 401,
+                    code: 'AUTH_TOKEN_REVOKED',
+                    message: 'Firebase ID token revoked.',
+                },
+            };
+        }
+
+        if (fe.code === 'auth/user-disabled') {
+            return {
+                ok: false,
+                failure: {
+                    status: 403,
+                    code: 'AUTH_USER_DISABLED',
+                    message: 'User account has been disabled.',
+                },
+            };
+        }
+
+        return {
+            ok: false,
+            failure: {
+                status: 401,
+                code: 'AUTH_TOKEN_INVALID',
+                message: 'Firebase authentication failed.',
+            },
+        };
+    }
+};
+
+/* -------------------------------------------------------------------------- */
+/*                       Role lookups  (NEW)                                  */
+/* -------------------------------------------------------------------------- */
+
+const lookupAdmin = async (uid: string): Promise<AdminUser | null> => {
+    const result = await pool.query<AdminUser>(
+        `
+        SELECT
+            id,
+            firebase_uid,
+            email,
+            full_name,
+            phone_number,
+            username,
+            profile_photo_url,
+            account_status,
+            role,
+            created_at
+        FROM public.admins
+        WHERE firebase_uid = $1
+        LIMIT 1
+        `,
+        [uid],
+    );
+    return result.rows[0] ?? null;
+};
+
+const lookupPassenger = async (uid: string): Promise<PassengerUser | null> => {
+    const result = await pool.query<PassengerUser>(
+        `
+        SELECT
+            id,
+            firebase_uid,
+            full_name,
+            phone,
+            email,
+            account_status,
+            mobile_money_number,
+            profile_photo_url
+        FROM public.passengers
+        WHERE firebase_uid = $1
+        LIMIT 1
+        `,
+        [uid],
+    );
+    return result.rows[0] ?? null;
+};
+
+const lookupDriver = async (uid: string): Promise<DriverUser | null> => {
+    const result = await pool.query<DriverUser>(
+        `
+        SELECT
+            id,
+            firebase_uid,
+            full_name,
+            phone,
+            email,
+            status,
+            is_online,
+            is_available,
+            registration_number
+        FROM public.drivers
+        WHERE firebase_uid = $1
+        LIMIT 1
+        `,
+        [uid],
+    );
+    return result.rows[0] ?? null;
+};
+
+/* -------------------------------------------------------------------------- */
 /*                          Token verification                                */
 /* -------------------------------------------------------------------------- */
+//
+// Path-aware now:
+//   • admin-only path   → strict admin enforcement (original behaviour)
+//   • any other path    → resolves admin / passenger / driver
+//
+// All original exports keep the same signature and semantics on admin
+// paths, so `app.use('/api', adminAuth)` in server.ts continues to guard
+// every admin endpoint without any code change elsewhere.
 
 export const verifyFirebaseToken = async (
     req: AuthenticatedRequest,
     res: Response,
     next: NextFunction
 ): Promise<void> => {
+    // ---- 1. Extract bearer token ------------------------------------------------
     const authHeader = req.headers.authorization;
 
     if (!authHeader || !authHeader.startsWith('Bearer ')) {
@@ -102,120 +361,123 @@ export const verifyFirebaseToken = async (
         return;
     }
 
-    let decodedToken: DecodedFirebaseToken;
+    // ---- 2. Verify the Firebase ID token ----------------------------------------
+    const verified = await verifyFirebaseIdToken(token);
 
-    // STEP 1: Verify the Firebase ID token.
-    try {
-        const verifiedToken = await firebaseAuth.verifyIdToken(token, true);
-
-        decodedToken = {
-            ...(verifiedToken as unknown as DecodedFirebaseToken),
-        };
-
-        req.decodedToken = decodedToken;
-    } catch (error: unknown) {
-        console.error('❌ Firebase token verification failed:', error);
-        const firebaseError = error as { code?: string; message?: string };
-
-        if (firebaseError.code === 'auth/id-token-expired') {
-            res.status(401).json({
-                success: false,
-                message: 'Firebase ID token expired.',
-                code: 'AUTH_TOKEN_EXPIRED',
-            });
-            return;
-        }
-
-        if (firebaseError.code === 'auth/id-token-revoked') {
-            res.status(401).json({
-                success: false,
-                message: 'Firebase ID token revoked.',
-                code: 'AUTH_TOKEN_REVOKED',
-            });
-            return;
-        }
-
-        if (firebaseError.code === 'auth/user-disabled') {
-            res.status(403).json({
-                success: false,
-                message: 'User account has been disabled.',
-                code: 'AUTH_USER_DISABLED',
-            });
-            return;
-        }
-
-        res.status(401).json({
+    if (!verified.ok) {
+        res.status(verified.failure.status).json({
             success: false,
-            message: 'Firebase authentication failed.',
-            code: 'AUTH_TOKEN_INVALID',
+            message: verified.failure.message,
+            code: verified.failure.code,
         });
         return;
     }
 
-    // STEP 2: Find the matching admin record in PostgreSQL.
+    const decodedToken = verified.decoded;
+    req.decodedToken = decodedToken;
+
+    const fullPath = fullPathOf(req);
+    const adminOnly = isAdminOnlyPath(fullPath);
+
+    // ---- 3. Resolve the caller against PostgreSQL -------------------------------
     try {
-        const result = await pool.query<AdminUser>(
-            `
-            SELECT
-                id,
-                firebase_uid,
-                email,
-                full_name,
-                phone_number,
-                username,
-                profile_photo_url,
-                account_status,
-                role,
-                created_at
-            FROM public.admins
-            WHERE firebase_uid = $1
-            LIMIT 1
-            `,
-            [decodedToken.uid]
-        );
+        // ============================================================
+        // 3a. Admin-only path: preserve the ORIGINAL strict behaviour.
+        // ============================================================
+        if (adminOnly) {
+            const admin = await lookupAdmin(decodedToken.uid);
 
-        if (result.rows.length === 0) {
-            res.status(403).json({
-                success: false,
-                message: 'No admin account is associated with this Firebase user.',
-                code: 'ADMIN_NOT_FOUND',
-            });
+            if (!admin) {
+                res.status(403).json({
+                    success: false,
+                    message: 'No admin account is associated with this Firebase user.',
+                    code: 'ADMIN_NOT_FOUND',
+                });
+                return;
+            }
+
+            if (String(admin.account_status ?? '').toLowerCase() !== 'active') {
+                res.status(403).json({
+                    success: false,
+                    message: 'Your admin account is not active.',
+                    code: 'ADMIN_ACCOUNT_INACTIVE',
+                });
+                return;
+            }
+
+            if (String(admin.role ?? '').toLowerCase() !== 'admin') {
+                res.status(403).json({
+                    success: false,
+                    message: 'Admin privileges are required.',
+                    code: 'ADMIN_FORBIDDEN',
+                });
+                return;
+            }
+
+            req.adminUser = admin;
+            req.authRole = 'admin';
+            next();
             return;
         }
 
-        const admin = result.rows[0];
+        // ============================================================
+        // 3b. Any other path (passenger wallet, ride actions, driver
+        //     wallet, etc.): resolve whichever role matches.
+        //
+        //     Parallel lookups keep this cheap — each is a single-row,
+        //     indexed query against `firebase_uid`.
+        // ============================================================
+        const [admin, passenger, driver] = await Promise.all([
+            lookupAdmin(decodedToken.uid).catch(() => null),
+            lookupPassenger(decodedToken.uid).catch(() => null),
+            lookupDriver(decodedToken.uid).catch(() => null),
+        ]);
 
-        // Only active admin accounts can access protected API routes.
-        if (String(admin.account_status ?? '').toLowerCase() !== 'active') {
-            res.status(403).json({
-                success: false,
-                message: 'Your admin account is not active.',
-                code: 'ADMIN_ACCOUNT_INACTIVE',
-            });
+        // Attach every matching row so route handlers can read the one
+        // they care about. `authRole` records the primary role, in
+        // priority order: admin → passenger → driver.
+        if (admin) req.adminUser = admin;
+        if (passenger) req.passenger = passenger;
+        if (driver) req.driver = driver;
+
+        if (admin) {
+            req.authRole = 'admin';
+            next();
             return;
         }
 
-        if (String(admin.role ?? '').toLowerCase() !== 'admin') {
-            res.status(403).json({
-                success: false,
-                message: 'Admin privileges are required.',
-                code: 'ADMIN_FORBIDDEN',
-            });
+        if (passenger) {
+            req.authRole = 'passenger';
+            next();
             return;
         }
 
-        // Make the admin profile available to /api/admin/me and other routes.
-        req.adminUser = admin;
-        next();
+        if (driver) {
+            req.authRole = 'driver';
+            next();
+            return;
+        }
+
+        // ============================================================
+        // 3c. Token is valid but the Firebase user is not registered
+        //     in any of admins / passengers / drivers.
+        // ============================================================
+        res.status(403).json({
+            success: false,
+            message: 'No account is associated with this Firebase user.',
+            code: 'USER_NOT_REGISTERED',
+            path: fullPath,
+        });
     } catch (error: unknown) {
-        console.error('❌ Admin database authentication error:', error);
+        console.error('❌ Auth database lookup error:', error);
 
-        const databaseError = error as { message?: string };
+        const dbError = error as { message?: string };
+
         res.status(500).json({
             success: false,
-            message: 'Unable to verify admin account.',
-            error: databaseError.message || 'Admin database lookup failed.',
-            code: 'ADMIN_DATABASE_ERROR',
+            message: 'Unable to verify account.',
+            error: dbError.message || 'Auth database lookup failed.',
+            code: 'AUTH_DATABASE_ERROR',
         });
     }
 };
@@ -277,6 +539,74 @@ export const requireAdmin = (
 };
 
 /**
+ * NEW: Requires the caller to be an active passenger.
+ *
+ * Mount AFTER `verifyFirebaseToken`. Passenger routes should use this so
+ * that a stray admin call to a passenger-only endpoint fails clearly
+ * (or, if you want admins to also be able to call it, omit this guard
+ * and read from `req.authRole` / `req.passenger`).
+ */
+export const requirePassenger = (
+    req: AuthenticatedRequest,
+    res: Response,
+    next: NextFunction
+): void => {
+    if (!req.passenger) {
+        res.status(403).json({
+            success: false,
+            message: 'A passenger account is required to access this resource.',
+            code: 'PASSENGER_REQUIRED',
+        });
+        return;
+    }
+
+    if (String(req.passenger.account_status ?? '').toLowerCase() !== 'active') {
+        res.status(403).json({
+            success: false,
+            message: 'Your passenger account is not active.',
+            code: 'PASSENGER_ACCOUNT_INACTIVE',
+        });
+        return;
+    }
+
+    next();
+};
+
+/**
+ * NEW: Requires the caller to be an active driver.
+ *
+ * Driver records may or may not carry an `account_status` column. If they
+ * do, we honour it; if not, we defer to the driver-side route handlers
+ * (which already gate on `status = 'approved'` etc.).
+ */
+export const requireDriver = (
+    req: AuthenticatedRequest,
+    res: Response,
+    next: NextFunction
+): void => {
+    if (!req.driver) {
+        res.status(403).json({
+            success: false,
+            message: 'A driver account is required to access this resource.',
+            code: 'DRIVER_REQUIRED',
+        });
+        return;
+    }
+
+    const status = String(req.driver.account_status ?? '').toLowerCase();
+    if (status && status !== 'active') {
+        res.status(403).json({
+            success: false,
+            message: 'Your driver account is not active.',
+            code: 'DRIVER_ACCOUNT_INACTIVE',
+        });
+        return;
+    }
+
+    next();
+};
+
+/**
  * Role-based access control factory.
  *
  * Example:
@@ -329,5 +659,31 @@ export const verifyFirebaseTokenAndRequireAdmin = async (
 ): Promise<void> => {
     await verifyFirebaseToken(req, res, () => {
         requireAdmin(req, res, next);
+    });
+};
+
+/**
+ * NEW convenience: verify the Firebase token AND require passenger.
+ */
+export const verifyFirebaseTokenAndRequirePassenger = async (
+    req: AuthenticatedRequest,
+    res: Response,
+    next: NextFunction
+): Promise<void> => {
+    await verifyFirebaseToken(req, res, () => {
+        requirePassenger(req, res, next);
+    });
+};
+
+/**
+ * NEW convenience: verify the Firebase token AND require driver.
+ */
+export const verifyFirebaseTokenAndRequireDriver = async (
+    req: AuthenticatedRequest,
+    res: Response,
+    next: NextFunction
+): Promise<void> => {
+    await verifyFirebaseToken(req, res, () => {
+        requireDriver(req, res, next);
     });
 };
