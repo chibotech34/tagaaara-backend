@@ -23,6 +23,7 @@ import {
 } from './middleware/firebaseAdmin';
 
 import passengerRoutes from './routes/passengerRoutes';
+import passengerSubscriptionRoutes from './routes/passengerSubscriptionRoutes';
 import passengerWalletRoutes from './routes/passengerWalletRoutes';
 import driverRoutes from './routes/driverRoutes';
 import driverWalletRoutes from './routes/driverWalletRoutes';
@@ -253,6 +254,19 @@ app.use('/api', passengerWalletRoutes);
 */
 
 app.use('/api/passengers', passengerRoutes);
+
+/*
+|--------------------------------------------------------------------------
+| Passenger Subscription Routes
+|--------------------------------------------------------------------------
+| Plans, current subscription, free trial, payment initialization,
+| OTP submission and payment verification.
+*/
+
+app.use(
+    '/api/passengers/subscription',
+    passengerSubscriptionRoutes,
+);
 
 /*
 |--------------------------------------------------------------------------
