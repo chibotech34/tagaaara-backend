@@ -1,1749 +1,1891 @@
-import { Router, Response } from 'express';
+import {
+    Router,
+    Request,
+    Response,
+    NextFunction,
+} from 'express';
+
+import { randomBytes } from 'crypto';
 import pool from '../config/database';
-import { firebaseMessaging } from '../config/firebase';
-import {
-    verifyFirebaseToken,
-    AuthenticatedRequest,
-} from '../middleware/firebaseAdmin';
-import {
-    initializeMobileMoneyCharge,
-    verifyTransaction,
-    generateReference,
-    fromPesewas,
-    submitOtp,
-    type PaystackProvider,
-} from '../services/paystackService';
+import { firebaseAuth } from '../config/firebase';
 
 const router = Router();
-const FLAT_COMMISSION = 2.0;
 
-type PaymentStatus =
-    | 'success'
-    | 'pending'
-    | 'pay_offline'
-    | 'send_otp'
-    | 'failed'
-    | 'reversed';
+const PAYSTACK_SECRET = process.env.PAYSTACK_SECRET_KEY ?? '';
+const PAYSTACK_BASE = 'https://api.paystack.co';
+const PAYSTACK_TIMEOUT_MS = 20_000;
 
-/* ==========================================================================
- * HELPERS
- * ========================================================================== */
-
-function getAuthenticatedUid(req: AuthenticatedRequest): string | null {
-    const uid = req.decodedToken?.uid;
-    return typeof uid === 'string' && uid.trim() ? uid.trim() : null;
+interface AuthReq extends Request {
+    decodedToken?: {
+        uid: string;
+        email?: string;
+    };
 }
 
-function normaliseStatus(value: unknown): PaymentStatus {
-    const status = String(value ?? 'pending').toLowerCase();
-    const allowed: PaymentStatus[] = [
-        'success',
-        'pending',
-        'pay_offline',
-        'send_otp',
-        'failed',
-        'reversed',
-    ];
-    return allowed.includes(status as PaymentStatus)
-        ? (status as PaymentStatus)
-        : 'pending';
+interface PaystackResponse {
+    status?: boolean;
+    message?: string;
+    data?: Record<string, any>;
 }
 
-function statusMessage(status: PaymentStatus): string {
-    switch (status) {
-        case 'success':
-            return 'Payment confirmed.';
-        case 'pay_offline':
-            return 'Check your phone and follow the Mobile Money approval instructions.';
-        case 'send_otp':
-            return 'Enter the verification code requested by the payment provider.';
-        case 'failed':
-        case 'reversed':
-            return 'The payment was not successful. Check your Mobile Money account before trying again.';
-        default:
-            return 'Your payment is processing. Please wait for confirmation before trying again.';
+interface PaystackResult {
+    ok: boolean;
+    httpStatus: number;
+    json: PaystackResponse;
+}
+
+interface Plan {
+    id: number;
+    name: string;
+    type: string;
+    price: string | number;
+    currency: string;
+    duration_days: number;
+}
+
+interface PaymentForVerification {
+    reference: string;
+    amount: string | number;
+    currency: string;
+}
+
+/* -------------------------------------------------------------------------- */
+/* AUTHENTICATION                                                             */
+/* -------------------------------------------------------------------------- */
+
+const verifyFirebaseToken = async (
+    req: AuthReq,
+    res: Response,
+    next: NextFunction,
+): Promise<void> => {
+    const authHeader = req.headers.authorization;
+
+    if (!authHeader?.startsWith('Bearer ')) {
+        res.status(401).json({
+            success: false,
+            code: 'AUTH_HEADER_MISSING',
+            message: 'Authentication required.',
+        });
+        return;
+    }
+
+    const token = authHeader.substring(7).trim();
+
+    if (!token) {
+        res.status(401).json({
+            success: false,
+            code: 'AUTH_TOKEN_MISSING',
+            message: 'Authentication token is missing.',
+        });
+        return;
+    }
+
+    try {
+        const decoded = await firebaseAuth.verifyIdToken(token);
+
+        req.decodedToken = {
+            uid: decoded.uid,
+            email: decoded.email,
+        };
+
+        next();
+    } catch (error) {
+        console.error(
+            '[passenger-sub] Firebase authentication failed:',
+            (error as Error).message,
+        );
+
+        res.status(401).json({
+            success: false,
+            code: 'AUTH_TOKEN_INVALID',
+            message: 'Authentication failed. Please log in again.',
+        });
+    }
+};
+
+function getUid(req: AuthReq): string | null {
+    return req.decodedToken?.uid ?? null;
+}
+
+/* -------------------------------------------------------------------------- */
+/* PAYSTACK HELPERS                                                            */
+/* -------------------------------------------------------------------------- */
+
+/**
+ * Important:
+ * Do not throw just because Paystack's JSON status is false.
+ *
+ * We need the response payload to inspect its message, code and data.
+ * Otherwise, Mobile Money failures can be converted into generic errors
+ * before the route has a chance to handle them.
+ */
+async function paystackRequest(
+    path: string,
+    method: 'GET' | 'POST',
+    body?: unknown,
+): Promise<PaystackResult> {
+    if (!PAYSTACK_SECRET) {
+        throw new Error('PAYSTACK_SECRET_KEY is not configured.');
+    }
+
+    const controller = new AbortController();
+
+    const timeout = setTimeout(
+        () => controller.abort(),
+        PAYSTACK_TIMEOUT_MS,
+    );
+
+    try {
+        const response = await fetch(`${PAYSTACK_BASE}${path}`, {
+            method,
+            headers: {
+                Authorization: `Bearer ${PAYSTACK_SECRET}`,
+                'Content-Type': 'application/json',
+                Accept: 'application/json',
+            },
+            ...(method === 'POST'
+                ? { body: JSON.stringify(body ?? {}) }
+                : {}),
+            signal: controller.signal,
+        });
+
+        const raw = await response.text();
+
+        let json: PaystackResponse;
+
+        try {
+            json = JSON.parse(raw) as PaystackResponse;
+        } catch {
+            throw new Error(
+                `Paystack returned an unreadable response (HTTP ${response.status}).`,
+            );
+        }
+
+        return {
+            ok: response.ok && json.status === true,
+            httpStatus: response.status,
+            json,
+        };
+    } finally {
+        clearTimeout(timeout);
     }
 }
 
-/* --------------------------------------------------------------------------
- * Provider normalisation.
- *
- * The server's canonical Paystack mobile-money codes are:
- *     'mtn'  → MTN Mobile Money
- *     'vod'  → Vodafone / Telecel Cash
- *     'atl'  → AirtelTigo Money
- *
- * The Flutter client may send UI labels ("MTN Mobile Money"), snake_case
- * ("mtn_momo"), kebab-case ("mtn-momo"), or historical brand names
- * ("Telecel", "Tigo"). We normalise all of them to the canonical code
- * before anything reaches Paystack.
- * -------------------------------------------------------------------------- */
+async function paystackPost(
+    path: string,
+    body: unknown,
+): Promise<PaystackResult> {
+    return paystackRequest(path, 'POST', body);
+}
 
-const PROVIDER_ALIASES: Record<string, PaystackProvider> = {
-    // --- MTN ---
-    mtn: 'mtn',
-    'mtn momo': 'mtn',
-    'mtn mobile money': 'mtn',
+async function paystackGet(
+    path: string,
+): Promise<PaystackResult> {
+    return paystackRequest(path, 'GET');
+}
 
-    // --- Vodafone / Telecel ---
-    vod: 'vod',
-    vodafone: 'vod',
-    'vodafone cash': 'vod',
-    telecel: 'vod',
-    'telecel cash': 'vod',
+function getPaystackData(
+    response: PaystackResponse,
+): Record<string, any> {
+    return response.data ?? {};
+}
 
-    // --- AirtelTigo / Tigo ---
-    atl: 'atl',
-    airteltigo: 'atl',
-    'airteltigo money': 'atl',
-    tigo: 'atl',
-    'tigo cash': 'atl',
-};
+function getPaystackMessage(
+    response: PaystackResponse,
+    fallback: string,
+): string {
+    const data = getPaystackData(response);
 
-/**
- * Normalise any user-supplied provider string to a `PaystackProvider`.
- *
- * - Trims whitespace
- * - Lowercases
- * - Collapses `_`, `-`, and runs of whitespace into a single space
- * - Looks up the canonical code in `PROVIDER_ALIASES`
- *
- * Returns `null` for unknown values so the caller can respond with a
- * descriptive 400.
- */
-function normalizeProvider(value: unknown): PaystackProvider | null {
-    const raw = String(value ?? '')
+    const candidates = [
+        data.display_text,
+        data.gateway_response,
+        data.message,
+        response.message,
+    ];
+
+    for (const candidate of candidates) {
+        if (
+            typeof candidate === 'string' &&
+            candidate.trim().length > 0
+        ) {
+            return candidate.trim().slice(0, 500);
+        }
+    }
+
+    return fallback;
+}
+
+/* -------------------------------------------------------------------------- */
+/* GENERAL HELPERS                                                            */
+/* -------------------------------------------------------------------------- */
+
+function normalizeProvider(
+    raw: string,
+): 'mtn' | 'vod' | 'atl' | null {
+    const value = String(raw ?? '')
         .trim()
         .toLowerCase()
-        .replace(/[\s_-]+/g, ' ');
-    return PROVIDER_ALIASES[raw] ?? null;
+        .replace(/[_\s]/g, '-');
+
+    if (['mtn', 'mtn-gh'].includes(value)) {
+        return 'mtn';
+    }
+
+    if (
+        [
+            'vod',
+            'vod-gh',
+            'telecel',
+            'telecel-gh',
+            'vodafone',
+            'vodafone-gh',
+        ].includes(value)
+    ) {
+        return 'vod';
+    }
+
+    if (
+        [
+            'atl',
+            'atl-gh',
+            'airteltigo',
+            'airteltigo-gh',
+            'airtel-tigo',
+        ].includes(value)
+    ) {
+        return 'atl';
+    }
+
+    return null;
 }
 
-function amountToGHS(value: unknown): number {
+function makeReference(uid: string): string {
+    const shortUid = uid
+        .substring(0, 10)
+        .replace(/[^a-zA-Z0-9]/g, '');
+
+    return [
+        'TEG-SUB-PASS',
+        shortUid,
+        Date.now(),
+        randomBytes(8).toString('hex'),
+    ].join('-');
+}
+
+function validReference(reference: string): boolean {
+    return /^[A-Za-z0-9_-]{10,100}$/.test(reference);
+}
+
+function normalizeCurrency(value: unknown): string {
+    return String(value || 'GHS').trim().toUpperCase();
+}
+
+function amountInPesewas(
+    value: string | number,
+): number | null {
     const amount = Number(value);
-    return Number.isFinite(amount) ? Math.round(amount * 100) / 100 : 0;
+
+    if (!Number.isFinite(amount) || amount <= 0) {
+        return null;
+    }
+
+    const pesewas = Math.round(amount * 100);
+
+    if (!Number.isSafeInteger(pesewas) || pesewas <= 0) {
+        return null;
+    }
+
+    if (Math.abs(amount * 100 - pesewas) > 0.000001) {
+        return null;
+    }
+
+    return pesewas;
 }
 
-/* ==========================================================================
- * PASSENGER LOOKUP / CREATE
- * ========================================================================== */
+function validatePaystackTransaction(
+    data: Record<string, any>,
+    payment: PaymentForVerification,
+): boolean {
+    const expectedAmount = amountInPesewas(payment.amount);
+    const receivedAmount = Number(data.amount);
 
-type PassengerRow = {
-    id: number;
-    full_name: string | null;
-    email: string | null;
-    phone: string | null;
-    mobile_money_number: string | null;
-};
+    return (
+        data.status === 'success' &&
+        String(data.reference ?? '') === payment.reference &&
+        expectedAmount !== null &&
+        Number.isSafeInteger(receivedAmount) &&
+        receivedAmount === expectedAmount &&
+        String(data.currency ?? '').trim().toUpperCase() ===
+        normalizeCurrency(payment.currency)
+    );
+}
 
-async function findPassenger(uid: string): Promise<PassengerRow | null> {
-    const result = await pool.query<PassengerRow>(
-        `SELECT id, full_name, email, phone, mobile_money_number
+function detectPaymentFailureCode(
+    message: string,
+): string | null {
+    const lower = String(message ?? '').toLowerCase();
+
+    if (
+        lower.includes('low_balance_or_payee_limit_reached_or_not_allowed') ||
+        lower.includes('insufficient_funds') ||
+        lower.includes('insufficient') ||
+        lower.includes('no fund') ||
+        lower.includes('not enough') ||
+        lower.includes('low balance') ||
+        lower.includes('balance is low') ||
+        lower.includes('not sufficient') ||
+        lower.includes('cannot perform this transaction') ||
+        lower.includes('declined due to insufficient')
+    ) {
+        return 'INSUFFICIENT_FUNDS';
+    }
+
+    if (
+        lower.includes('wrong pin') ||
+        lower.includes('invalid pin') ||
+        lower.includes('incorrect pin')
+    ) {
+        return 'WRONG_PIN';
+    }
+
+    if (lower.includes('declined')) {
+        return 'DECLINED';
+    }
+
+    if (
+        lower.includes('timeout') ||
+        lower.includes('timed out')
+    ) {
+        return 'TIMEOUT';
+    }
+
+    if (lower.includes('cancel')) {
+        return 'CANCELLED';
+    }
+
+    return null;
+}
+
+function resolvePaystackFailureCode(
+    data: Record<string, any> | undefined,
+    message: string,
+): string | null {
+    const rawCode = String(data?.code ?? '')
+        .trim()
+        .toLowerCase();
+
+    if (
+        rawCode === 'low_balance_or_payee_limit_reached_or_not_allowed' ||
+        rawCode === 'insufficient_funds'
+    ) {
+        return 'INSUFFICIENT_FUNDS';
+    }
+
+    return detectPaymentFailureCode(
+        `${rawCode} ${message}`,
+    );
+}
+
+function friendlyInsufficientFundsMessage(
+    data: Record<string, any> | undefined,
+    fallback: string,
+): string {
+    const rawCode = String(data?.code ?? '').toLowerCase();
+    const rawMessage = String(fallback ?? '').toLowerCase();
+
+    if (
+        rawCode.includes('low_balance_or_payee_limit_reached_or_not_allowed') ||
+        rawMessage.includes('low_balance_or_payee_limit_reached_or_not_allowed') ||
+        rawMessage.includes('insufficient_funds')
+    ) {
+        return (
+            'Your Mobile Money wallet does not have enough funds, or your ' +
+            'payee limit has been reached. Please top up or check your ' +
+            'transaction limits and try again.'
+        );
+    }
+
+    return fallback;
+}
+
+function paymentFailureResponse(
+    response: PaystackResponse,
+    fallback: string,
+): {
+    code: string;
+    message: string;
+} {
+    const data = getPaystackData(response);
+    const message = getPaystackMessage(response, fallback);
+    const code = resolvePaystackFailureCode(data, message);
+
+    return {
+        code: code ?? 'CHARGE_FAILED',
+        message: code === 'INSUFFICIENT_FUNDS'
+            ? friendlyInsufficientFundsMessage(data, message)
+            : message,
+    };
+}
+
+async function passengerForUid(uid: string) {
+    const result = await pool.query(
+        `SELECT id, firebase_uid, full_name, phone, email
          FROM public.passengers
-         WHERE firebase_uid = $1::varchar
+         WHERE firebase_uid = $1
          LIMIT 1`,
         [uid],
     );
+
     return result.rows[0] ?? null;
 }
 
-async function findOrCreatePassenger(
-    uid: string,
-    fallback?: {
-        full_name?: string;
-        email?: string;
-        phone?: string;
-    },
-): Promise<PassengerRow> {
-    const existing = await findPassenger(uid);
-    if (existing) return existing;
-
-    const fullName = (fallback?.full_name ?? '').trim() || 'Passenger';
-    const phone =
-        (fallback?.phone ?? '').trim() || `pending-${uid.slice(0, 12)}`;
-    const email = (fallback?.email ?? '').trim() || null;
-    const momo = (fallback?.phone ?? '').trim() || null;
-
-    try {
-        const inserted = await pool.query<PassengerRow>(
-            `INSERT INTO public.passengers (
-                firebase_uid, full_name, phone, email, mobile_money_number
-             )
-             VALUES ($1::varchar, $2::varchar, $3::varchar, $4::varchar, $5::varchar)
-             RETURNING id, full_name, email, phone, mobile_money_number`,
-            [uid, fullName, phone, email, momo],
-        );
-        return inserted.rows[0];
-    } catch (error: any) {
-        if (error?.code === '23505') {
-            const retry = await findPassenger(uid);
-            if (retry) return retry;
-        }
-        throw error;
-    }
-}
-
-/* ==========================================================================
- * WALLET LOOKUP / CREATE
- * ========================================================================== */
-
-type WalletRow = {
-    id: number;
-    passenger_id: number;
-    balance: string | number;
-    pending_balance: string | number;
-    total_spent: string | number;
-    last_transaction_at: Date | null;
-    created_at: Date;
-    updated_at: Date;
-};
-
-async function getOrCreatePassengerWallet(
-    passengerId: number,
-): Promise<WalletRow> {
-    const selectSql = `
-        SELECT id, passenger_id, balance, pending_balance, total_spent,
-               last_transaction_at, created_at, updated_at
-        FROM public.wallets
-        WHERE passenger_id = $1::integer
-        LIMIT 1`;
-
-    const found = await pool.query<WalletRow>(selectSql, [passengerId]);
-    if (found.rows.length) return found.rows[0];
-
-    try {
-        const inserted = await pool.query<WalletRow>(
-            `INSERT INTO public.wallets (
-                passenger_id, balance, pending_balance, total_spent,
-                created_at, updated_at
-             )
-             VALUES ($1::integer, 0, 0, 0, NOW(), NOW())
-             RETURNING id, passenger_id, balance, pending_balance, total_spent,
-                       last_transaction_at, created_at, updated_at`,
-            [passengerId],
-        );
-        return inserted.rows[0];
-    } catch (error: any) {
-        if (error?.code === '23505') {
-            const retry = await pool.query<WalletRow>(selectSql, [passengerId]);
-            if (retry.rows.length) return retry.rows[0];
-        }
-        throw error;
-    }
-}
-
-async function getWalletBalance(
-    walletId: number | string,
-): Promise<number | null> {
-    const result = await pool.query<{ balance: string | number }>(
-        `SELECT balance FROM public.wallets WHERE id = $1::bigint LIMIT 1`,
-        [walletId],
-    );
-    return result.rows.length ? Number(result.rows[0].balance) || 0 : null;
-}
-
-/* ==========================================================================
- * DRIVER PAYMENT NOTIFICATION
- * ========================================================================== */
-
-async function notifyDriverPaymentReceived(
-    driverUid: string | null,
-    rideId: number,
-    earnings: number,
-    fare: number,
-    commission: number,
-): Promise<void> {
-    if (!driverUid) return;
-
-    try {
-        const tokenResult = await pool.query<{ token: string }>(
-            `SELECT token
-             FROM public.fcm_tokens
-             WHERE user_id = $1::varchar
-             ORDER BY updated_at DESC NULLS LAST
-             LIMIT 1`,
-            [driverUid],
-        );
-
-        const token = tokenResult.rows[0]?.token;
-        if (!token) return;
-
-        await firebaseMessaging.send({
-            token,
-            notification: {
-                title: 'Payment Received',
-                body: `You earned GH₵${earnings.toFixed(2)} for ride #${rideId}.`,
-            },
-            data: {
-                role: 'driver',
-                notificationType: 'payment_received',
-                targetScreen: 'driver_wallet',
-                status: 'paid',
-                rideId: String(rideId),
-                amount: earnings.toFixed(2),
-                fare: fare.toFixed(2),
-                commission: commission.toFixed(2),
-            },
-        });
-    } catch (error: any) {
-        if (
-            error?.code === 'messaging/invalid-registration-token' ||
-            error?.code === 'messaging/registration-token-not-registered'
-        ) {
-            try {
-                await pool.query(
-                    `DELETE FROM public.fcm_tokens
-                     WHERE user_id = $1::varchar AND token IS NOT NULL`,
-                    [driverUid],
-                );
-            } catch (deleteError) {
-                console.error('Failed to clean up FCM token:', deleteError);
-            }
-        }
-        console.error('Driver payment notification failed:', error);
-    }
-}
-
-/* ==========================================================================
- * applySuccessfulPayment — applies a verified Paystack payment exactly once.
- * ========================================================================== */
-
-export async function applySuccessfulPayment(
+async function getPassengerPayment(
     reference: string,
-    paystackData: Record<string, any>,
+    uid: string,
+) {
+    const result = await pool.query(
+        `SELECT
+            psp.id,
+            psp.passenger_id,
+            psp.plan_id,
+            psp.amount,
+            psp.currency,
+            psp.status,
+            psp.applied,
+            psp.subscription_id,
+            p.firebase_uid
+         FROM public.passenger_subscription_payments psp
+         INNER JOIN public.passengers p
+            ON p.id = psp.passenger_id
+         WHERE psp.reference = $1
+           AND p.firebase_uid = $2
+         LIMIT 1`,
+        [reference, uid],
+    );
+
+    return result.rows[0] ?? null;
+}
+
+/* -------------------------------------------------------------------------- */
+/* PAYMENT FAILURE DATABASE UPDATE                                            */
+/* -------------------------------------------------------------------------- */
+
+async function markPaymentFailed(
+    reference: string,
+    message: string,
+): Promise<void> {
+    await pool.query(
+        `UPDATE public.passenger_subscription_payments
+         SET status = 'failed',
+             failure_reason = $1,
+             updated_at = NOW()
+         WHERE reference = $2
+           AND status = 'pending'`,
+        [message, reference],
+    );
+
+    await pool.query(
+        `UPDATE public.paystack_transactions
+         SET status = 'failed',
+             updated_at = NOW()
+         WHERE reference = $1
+           AND purpose = 'passenger_subscription'`,
+        [reference],
+    );
+}
+
+/* -------------------------------------------------------------------------- */
+/* SUBSCRIPTION ACTIVATION                                                    */
+/* -------------------------------------------------------------------------- */
+
+async function activateFromReference(
+    reference: string,
 ): Promise<{
-    applied: boolean;
-    alreadyApplied: boolean;
-    purpose: string | null;
-    newBalance: number | null;
+    success: boolean;
+    status: string;
+    message: string;
 }> {
     const client = await pool.connect();
-    let notification: {
-        driverUid: string | null;
-        rideId: number;
-        earnings: number;
-        fare: number;
-        commission: number;
-    } | null = null;
 
     try {
         await client.query('BEGIN');
 
-        const txResult = await client.query(
-            `SELECT *
-             FROM public.paystack_transactions
-             WHERE reference = $1::varchar
+        const paymentResult = await client.query(
+            `SELECT
+                id,
+                passenger_id,
+                plan_id,
+                amount,
+                currency,
+                status,
+                applied
+             FROM public.passenger_subscription_payments
+             WHERE reference = $1
              LIMIT 1
              FOR UPDATE`,
             [reference],
         );
 
-        if (!txResult.rows.length) {
+        if (paymentResult.rows.length === 0) {
             await client.query('ROLLBACK');
+
             return {
-                applied: false,
-                alreadyApplied: false,
-                purpose: null,
-                newBalance: null,
+                success: false,
+                status: 'failed',
+                message: 'Payment reference not found.',
             };
         }
 
-        const tx = txResult.rows[0];
+        const payment = paymentResult.rows[0];
 
-        if (tx.applied === true) {
-            let balance: number | null = null;
-            if (tx.purpose === 'wallet_topup' && tx.wallet_id) {
-                const result = await client.query(
-                    `SELECT balance FROM public.wallets WHERE id = $1::bigint`,
-                    [tx.wallet_id],
-                );
-                if (result.rows.length) {
-                    balance = Number(result.rows[0].balance) || 0;
-                }
-            }
+        if (payment.applied === true) {
             await client.query('COMMIT');
+
             return {
-                applied: true,
-                alreadyApplied: true,
-                purpose: tx.purpose,
-                newBalance: balance,
+                success: true,
+                status: 'success',
+                message: 'Subscription already activated.',
             };
         }
 
-        const paidPesewas = Number(paystackData?.amount);
-        if (!Number.isFinite(paidPesewas) || paidPesewas <= 0) {
+        if (payment.status !== 'pending') {
             await client.query('ROLLBACK');
+
             return {
-                applied: false,
-                alreadyApplied: false,
-                purpose: tx.purpose,
-                newBalance: null,
+                success: false,
+                status: String(payment.status),
+                message: 'Payment is not eligible for activation.',
             };
         }
 
-        const paidGHS = fromPesewas(paidPesewas);
-        const expectedGHS = amountToGHS(tx.amount);
+        const passengerResult = await client.query(
+            `SELECT id
+             FROM public.passengers
+             WHERE id = $1
+             LIMIT 1
+             FOR UPDATE`,
+            [payment.passenger_id],
+        );
 
-        if (Math.abs(paidGHS - expectedGHS) > 0.01) {
-            console.error('Paystack amount mismatch:', {
-                reference,
-                paidGHS,
-                expectedGHS,
-            });
-            await client.query(
-                `UPDATE public.paystack_transactions
-                 SET paystack_verify = $1::jsonb,
-                     updated_at = NOW()
-                 WHERE reference = $2::varchar AND applied = FALSE`,
-                [JSON.stringify(paystackData), reference],
-            );
-            await client.query('COMMIT');
-            return {
-                applied: false,
-                alreadyApplied: false,
-                purpose: tx.purpose,
-                newBalance: null,
-            };
+        if (passengerResult.rows.length === 0) {
+            throw new Error('Passenger record no longer exists.');
         }
 
-        let newBalance: number | null = null;
+        const planResult = await client.query(
+            `SELECT id, name, type, price, currency, duration_days
+             FROM public.subscription_plans
+             WHERE id = $1
+             LIMIT 1`,
+            [payment.plan_id],
+        );
 
-        if (tx.purpose === 'wallet_topup') {
-            const walletResult = await client.query(
-                `SELECT id, passenger_id, balance
-                 FROM public.wallets
-                 WHERE id = $1::bigint
-                 LIMIT 1
-                 FOR UPDATE`,
-                [tx.wallet_id],
-            );
-
-            if (!walletResult.rows.length) {
-                throw new Error('Wallet not found for verified top-up.');
-            }
-
-            const wallet = walletResult.rows[0];
-            const before = Number(wallet.balance) || 0;
-            const after = Math.round((before + expectedGHS) * 100) / 100;
-
-            await client.query(
-                `UPDATE public.wallets
-                 SET balance = $1::numeric,
-                     last_transaction_at = NOW(),
-                     updated_at = NOW()
-                 WHERE id = $2::bigint`,
-                [after, wallet.id],
-            );
-
-            await client.query(
-                `INSERT INTO public.transactions (
-                    wallet_id, passenger_id, type, amount,
-                    balance_before, balance_after, status,
-                    payment_method, provider, description,
-                    created_at, updated_at
-                 )
-                 VALUES (
-                    $1::bigint, $2::integer, 'topup', $3::numeric,
-                    $4::numeric, $5::numeric, 'completed',
-                    'paystack_momo', $6::varchar, $7::text,
-                    NOW(), NOW()
-                 )`,
-                [
-                    wallet.id,
-                    wallet.passenger_id,
-                    expectedGHS,
-                    before,
-                    after,
-                    tx.provider ?? 'mtn',
-                    `Paystack top-up reference ${reference}`,
-                ],
-            );
-
-            newBalance = after;
-        } else if (tx.purpose === 'ride_payment') {
-            const rideResult = await client.query(
-                `SELECT
-                    r.id, r.passenger_id, r.driver_id, r.fare,
-                    r.payment_status,
-                    p.full_name AS passenger_name
-                 FROM public.rides r
-                 JOIN public.passengers p ON p.id = r.passenger_id
-                 WHERE r.id = $1::integer
-                   AND r.passenger_id = $2::integer
-                 LIMIT 1
-                 FOR UPDATE OF r`,
-                [tx.ride_id, tx.passenger_id],
-            );
-
-            if (!rideResult.rows.length) {
-                throw new Error('Ride not found for verified payment.');
-            }
-
-            const ride = rideResult.rows[0];
-            const fare = amountToGHS(ride.fare);
-
-            if (ride.payment_status === 'paid') {
-                await client.query(
-                    `UPDATE public.paystack_transactions
-                     SET status = 'refund_review',
-                         paystack_verify = $1::jsonb,
-                         updated_at = NOW()
-                     WHERE reference = $2::varchar AND applied = FALSE`,
-                    [JSON.stringify(paystackData), reference],
-                );
-                await client.query('COMMIT');
-                return {
-                    applied: false,
-                    alreadyApplied: false,
-                    purpose: tx.purpose,
-                    newBalance: null,
-                };
-            }
-
-            if (fare <= 0 || Math.abs(fare - expectedGHS) > 0.01) {
-                await client.query(
-                    `UPDATE public.paystack_transactions
-                     SET paystack_verify = $1::jsonb,
-                         updated_at = NOW()
-                     WHERE reference = $2::varchar AND applied = FALSE`,
-                    [JSON.stringify(paystackData), reference],
-                );
-                await client.query('COMMIT');
-                return {
-                    applied: false,
-                    alreadyApplied: false,
-                    purpose: tx.purpose,
-                    newBalance: null,
-                };
-            }
-
-            const commission = Math.min(FLAT_COMMISSION, fare);
-            const earnings = Math.max(0, fare - commission);
-
-            if (ride.driver_id) {
-                const driverResult = await client.query(
-                    `SELECT id FROM public.drivers
-                     WHERE uid = $1::varchar LIMIT 1`,
-                    [ride.driver_id],
-                );
-                const driverId = driverResult.rows[0]?.id;
-
-                if (driverId) {
-                    const walletResult = await client.query(
-                        `SELECT id, balance FROM public.driver_wallets
-                         WHERE driver_id = $1::bigint
-                         LIMIT 1
-                         FOR UPDATE`,
-                        [driverId],
-                    );
-
-                    if (walletResult.rows.length) {
-                        const dw = walletResult.rows[0];
-                        const before = Number(dw.balance) || 0;
-                        const after =
-                            Math.round((before + earnings) * 100) / 100;
-
-                        await client.query(
-                            `UPDATE public.driver_wallets
-                             SET balance = $1::numeric,
-                                 last_transaction_at = NOW(),
-                                 updated_at = NOW()
-                             WHERE id = $2::bigint`,
-                            [after, dw.id],
-                        );
-
-                        await client.query(
-                            `INSERT INTO public.driver_transactions (
-                                driver_id, wallet_id, ride_id, amount,
-                                type, status, balance_before, balance_after,
-                                transaction_reference, description, metadata,
-                                created_at, updated_at
-                             )
-                             VALUES (
-                                $1::bigint, $2::bigint, $3::integer,
-                                $4::numeric, 'ride_earning', 'completed',
-                                $5::numeric, $6::numeric, $7::varchar,
-                                $8::text, $9::jsonb, NOW(), NOW()
-                             )`,
-                            [
-                                driverId,
-                                dw.id,
-                                ride.id,
-                                earnings,
-                                before,
-                                after,
-                                `PAYSTACK-${reference}`,
-                                `Earnings from ride #${ride.id}`,
-                                JSON.stringify({
-                                    ride_id: ride.id,
-                                    passenger_id: ride.passenger_id,
-                                    source: 'paystack',
-                                    reference,
-                                }),
-                            ],
-                        );
-                    }
-                }
-            }
-
-            await client.query(
-                `UPDATE public.rides
-                 SET payment_status = 'paid',
-                     driver_earnings = $1::numeric,
-                     tegaara_commission = $2::numeric,
-                     paid_at = NOW(),
-                     updated_at = NOW()
-                 WHERE id = $3::integer`,
-                [earnings, commission, ride.id],
-            );
-
-            const passengerWallet = await client.query(
-                `SELECT id, balance FROM public.wallets
-                 WHERE passenger_id = $1::integer LIMIT 1`,
-                [ride.passenger_id],
-            );
-
-            if (passengerWallet.rows.length) {
-                const wallet = passengerWallet.rows[0];
-                const balance = Number(wallet.balance) || 0;
-
-                await client.query(
-                    `INSERT INTO public.transactions (
-                        wallet_id, passenger_id, ride_id, type, amount,
-                        balance_before, balance_after, status,
-                        payment_method, description, created_at, updated_at
-                     )
-                     VALUES (
-                        $1::bigint, $2::integer, $3::integer,
-                        'ride_payment', $4::numeric, $5::numeric,
-                        $5::numeric, 'completed', 'paystack_momo',
-                        $6::text, NOW(), NOW()
-                     )`,
-                    [
-                        wallet.id,
-                        ride.passenger_id,
-                        ride.id,
-                        fare,
-                        balance,
-                        `Paystack MoMo payment for ride #${ride.id}`,
-                    ],
-                );
-            }
-
-            notification = {
-                driverUid: ride.driver_id,
-                rideId: Number(ride.id),
-                earnings,
-                fare,
-                commission,
-            };
-        } else {
-            throw new Error(`Unsupported payment purpose: ${tx.purpose}`);
+        if (planResult.rows.length === 0) {
+            throw new Error('Subscription plan not found.');
         }
+
+        const plan = planResult.rows[0] as Plan;
+        const durationDays = Number(plan.duration_days);
+
+        if (
+            String(plan.type).toLowerCase() === 'trial' ||
+            !Number.isInteger(durationDays) ||
+            durationDays <= 0
+        ) {
+            throw new Error('Invalid paid subscription plan.');
+        }
+
+        if (amountInPesewas(payment.amount) === null) {
+            throw new Error('Invalid stored payment amount.');
+        }
+
+        const existingResult = await client.query(
+            `SELECT id, expires_at
+             FROM public.passenger_subscriptions
+             WHERE passenger_id = $1
+               AND status IN ('trial', 'active')
+               AND (
+                    expires_at IS NULL
+                    OR expires_at > NOW()
+               )
+             ORDER BY expires_at DESC NULLS FIRST, created_at DESC
+             LIMIT 1
+             FOR UPDATE`,
+            [payment.passenger_id],
+        );
+
+        const existingExpiry = existingResult.rows[0]?.expires_at;
+
+        const clockResult = await client.query(
+            `SELECT NOW() AS now`,
+        );
+
+        const databaseNow = new Date(clockResult.rows[0].now);
+        const expiryDate = existingExpiry
+            ? new Date(existingExpiry)
+            : null;
+
+        const startAt =
+            expiryDate && expiryDate.getTime() > databaseNow.getTime()
+                ? expiryDate
+                : databaseNow;
+
+        const expiresAt = new Date(
+            startAt.getTime() +
+            durationDays * 24 * 60 * 60 * 1000,
+        );
+
+        await client.query(
+            `UPDATE public.passenger_subscriptions
+             SET status = 'expired',
+                 updated_at = NOW()
+             WHERE passenger_id = $1
+               AND status IN ('trial', 'active')`,
+            [payment.passenger_id],
+        );
+
+        const subscriptionResult = await client.query(
+            `INSERT INTO public.passenger_subscriptions
+                (
+                    passenger_id,
+                    plan_id,
+                    status,
+                    starts_at,
+                    expires_at,
+                    is_trial,
+                    trial_used,
+                    price_paid,
+                    currency
+                )
+             VALUES ($1, $2, 'active', $3, $4, FALSE, FALSE, $5, $6)
+             RETURNING id`,
+            [
+                payment.passenger_id,
+                payment.plan_id,
+                startAt.toISOString(),
+                expiresAt.toISOString(),
+                Number(payment.amount),
+                normalizeCurrency(payment.currency),
+            ],
+        );
+
+        const subscriptionId = subscriptionResult.rows[0].id;
+
+        await client.query(
+            `UPDATE public.passenger_subscription_payments
+             SET status = 'success',
+                 applied = TRUE,
+                 paid_at = NOW(),
+                 subscription_id = $1,
+                 updated_at = NOW()
+             WHERE id = $2`,
+            [subscriptionId, payment.id],
+        );
 
         await client.query(
             `UPDATE public.paystack_transactions
-             SET applied = TRUE,
-                 status = 'success',
-                 paystack_verify = $1::jsonb,
+             SET status = 'success',
+                 applied = TRUE,
                  completed_at = NOW(),
                  updated_at = NOW()
-             WHERE reference = $2::varchar AND applied = FALSE`,
-            [JSON.stringify(paystackData), reference],
+             WHERE reference = $1
+               AND purpose = 'passenger_subscription'`,
+            [reference],
         );
 
         await client.query('COMMIT');
 
-        if (notification) {
-            void notifyDriverPaymentReceived(
-                notification.driverUid,
-                notification.rideId,
-                notification.earnings,
-                notification.fare,
-                notification.commission,
-            );
-        }
-
         return {
-            applied: true,
-            alreadyApplied: false,
-            purpose: tx.purpose,
-            newBalance,
+            success: true,
+            status: 'success',
+            message: 'Subscription activated successfully.',
         };
     } catch (error) {
         try {
             await client.query('ROLLBACK');
         } catch {
-            // ignore
+            // Preserve the original error.
         }
-        console.error(`Payment application failed for ${reference}:`, error);
+
+        console.error(
+            '[passenger-sub] activation failed:',
+            (error as Error).message,
+        );
+
         return {
-            applied: false,
-            alreadyApplied: false,
-            purpose: null,
-            newBalance: null,
+            success: false,
+            status: 'failed',
+            message: 'Subscription activation failed.',
         };
     } finally {
         client.release();
     }
 }
 
-/* ==========================================================================
- * GET /passengers/wallet
- * ========================================================================== */
+/* -------------------------------------------------------------------------- */
+/* GET /plans                                                                 */
+/* -------------------------------------------------------------------------- */
 
-router.get(
-    '/passengers/wallet',
-    verifyFirebaseToken,
-    async (req: AuthenticatedRequest, res: Response) => {
-        const uid = getAuthenticatedUid(req);
-        if (!uid)
-            return res
-                .status(401)
-                .json({ success: false, message: 'Unauthenticated.' });
+router.get('/plans', verifyFirebaseToken, async (_req, res) => {
+    try {
+        const result = await pool.query(
+            `SELECT
+                id,
+                name,
+                type,
+                price,
+                currency,
+                duration_days,
+                description,
+                is_active,
+                sort_order
+             FROM public.subscription_plans
+             WHERE is_active = TRUE
+             ORDER BY sort_order, id`,
+        );
 
-        try {
-            const passenger = await findPassenger(uid);
-            if (!passenger)
-                return res.status(404).json({
-                    success: false,
-                    message: 'Passenger profile not found.',
-                });
+        return res.status(200).json({
+            success: true,
+            plans: result.rows,
+        });
+    } catch (error) {
+        console.error(
+            '[passenger-sub] /plans:',
+            (error as Error).message,
+        );
 
-            // Use the same idempotent lookup/create helper as POST /wallet.
-            // This prevents a newly registered passenger or a delayed wallet
-            // creation request from leaving the app stuck on a 404 response.
-            const w = await getOrCreatePassengerWallet(passenger.id);
-
-            return res.status(200).json({
-                success: true,
-                wallet: {
-                    id: w.id,
-                    passengerId: w.passenger_id,
-                    balance: Number(w.balance) || 0,
-                    pendingBalance: Number(w.pending_balance) || 0,
-                    totalSpent: Number(w.total_spent) || 0,
-                    lastTransactionAt: w.last_transaction_at,
-                    createdAt: w.created_at,
-                    updatedAt: w.updated_at,
-                    currency: 'GHS',
-                    isActive: true,
-                },
-            });
-        } catch (error) {
-            console.error('GET wallet failed:', error);
-            return res
-                .status(500)
-                .json({ success: false, message: 'Failed to load wallet.' });
-        }
-    },
-);
-
-/* ==========================================================================
- * POST /passengers/wallet
- * ========================================================================== */
-
-router.post(
-    '/passengers/wallet',
-    verifyFirebaseToken,
-    async (req: AuthenticatedRequest, res: Response) => {
-        const uid = getAuthenticatedUid(req);
-        if (!uid)
-            return res
-                .status(401)
-                .json({ success: false, message: 'Unauthenticated.' });
-
-        const bodyFullName = String(req.body?.full_name ?? '').trim();
-        const bodyEmail = String(req.body?.email ?? '').trim();
-        const bodyPhone = String(req.body?.phone ?? '').trim();
-
-        try {
-            const passenger = await findOrCreatePassenger(uid, {
-                full_name: bodyFullName || undefined,
-                email: bodyEmail || undefined,
-                phone: bodyPhone || undefined,
-            });
-
-            const w = await getOrCreatePassengerWallet(passenger.id);
-
-            return res.status(200).json({
-                success: true,
-                wallet: {
-                    id: w.id,
-                    passengerId: w.passenger_id,
-                    balance: Number(w.balance) || 0,
-                    pendingBalance: Number(w.pending_balance) || 0,
-                    totalSpent: Number(w.total_spent) || 0,
-                    currency: 'GHS',
-                    isActive: true,
-                    lastTransactionAt: w.last_transaction_at,
-                    createdAt: w.created_at,
-                    updatedAt: w.updated_at,
-                },
-            });
-        } catch (error: any) {
-            console.error('POST /passengers/wallet failed:', {
-                uid,
-                code: error?.code,
-                message: error?.message,
-                detail: error?.detail,
-                hint: error?.hint,
-                where: error?.where,
-                schema: error?.schema,
-                table: error?.table,
-                column: error?.column,
-                constraint: error?.constraint,
-            });
-
-            const code = error?.code ?? 'UNKNOWN';
-
-            if (code === '42P01') {
-                return res.status(500).json({
-                    success: false,
-                    code,
-                    message:
-                        'Server schema error: a required table is missing.',
-                });
-            }
-            if (code === '42703') {
-                return res.status(500).json({
-                    success: false,
-                    code,
-                    message: `Server schema error: missing column "${error?.column ?? 'unknown'
-                        }".`,
-                });
-            }
-            if (code === '23502') {
-                return res.status(500).json({
-                    success: false,
-                    code,
-                    message: `Server schema error: required field "${error?.column ?? 'unknown'
-                        }" was not provided.`,
-                });
-            }
-            if (code === '23514') {
-                return res.status(500).json({
-                    success: false,
-                    code,
-                    message: `Server schema error: constraint "${error?.constraint ?? 'unknown'
-                        }" was violated.`,
-                });
-            }
-
-            return res.status(500).json({
-                success: false,
-                code,
-                message: `Wallet creation failed (${code}): ${error?.message ?? 'unknown error'
-                    }`,
-            });
-        }
-    },
-);
-
-/* Legacy direct top-up disabled. */
-router.post(
-    '/passengers/wallet/topup',
-    verifyFirebaseToken,
-    (_req: AuthenticatedRequest, res: Response) =>
-        res.status(410).json({
+        return res.status(500).json({
             success: false,
-            code: 'LEGACY_TOPUP_DISABLED',
-            message:
-                'Direct wallet top-ups are disabled. Use Paystack Mobile Money.',
-        }),
-);
+            code: 'PLANS_FETCH_FAILED',
+            message: 'Unable to retrieve subscription plans.',
+        });
+    }
+});
 
-/* ==========================================================================
- * GET /passengers/wallet/pending-payment-ride
- * ========================================================================== */
+/* -------------------------------------------------------------------------- */
+/* GET /current                                                               */
+/* -------------------------------------------------------------------------- */
 
-router.get(
-    '/passengers/wallet/pending-payment-ride',
-    verifyFirebaseToken,
-    async (req: AuthenticatedRequest, res: Response) => {
-        const uid = getAuthenticatedUid(req);
-        if (!uid)
-            return res
-                .status(401)
-                .json({ success: false, message: 'Unauthenticated.' });
+router.get('/current', verifyFirebaseToken, async (req: AuthReq, res) => {
+    try {
+        const uid = getUid(req);
 
-        try {
-            const passenger = await findPassenger(uid);
-            if (!passenger)
-                return res.status(404).json({
-                    success: false,
-                    message: 'Passenger profile not found.',
-                });
+        if (!uid) {
+            return res.status(401).json({
+                success: false,
+                code: 'AUTH_USER_MISSING',
+                message: 'Authenticated user not found.',
+            });
+        }
 
-            const result = await pool.query(
-                `SELECT r.id AS ride_id, r.fare AS amount, r.completed_at,
-                        d.uid AS driver_id, d.full_name AS driver_name,
-                        d.phone AS driver_phone,
-                        d.mobile_money_number AS driver_momo_number,
-                        d.mobile_money_provider AS driver_momo_provider,
-                        d.profile_photo_url AS driver_photo_url,
-                        d.vehicle_type, d.vehicle_model, d.vehicle_color,
-                        d.registration_number AS vehicle_registration,
-                        d.vehicle_year
-                 FROM public.rides r
-                 LEFT JOIN public.drivers d ON d.uid = r.driver_id
-                 WHERE r.passenger_id = $1::integer
-                   AND r.status = 'completed'
-                   AND (r.payment_status IS NULL OR r.payment_status <> 'paid')
-                   AND r.driver_id IS NOT NULL
-                 ORDER BY r.completed_at DESC NULLS LAST, r.id DESC
-                 LIMIT 1`,
-                [passenger.id],
-            );
+        const passenger = await passengerForUid(uid);
 
-            return res.json({
+        if (!passenger) {
+            return res.status(200).json({
                 success: true,
-                ride: result.rows[0] ?? null,
-            });
-        } catch (error) {
-            console.error('Pending ride lookup failed:', error);
-            return res.status(500).json({
-                success: false,
-                message: 'Failed to load pending payment ride.',
+                subscription: null,
+                trial_used: false,
             });
         }
-    },
-);
 
-/* ==========================================================================
- * GET /passengers/transactions
- * ========================================================================== */
-
-router.get(
-    '/passengers/transactions',
-    verifyFirebaseToken,
-    async (req: AuthenticatedRequest, res: Response) => {
-        const uid = getAuthenticatedUid(req);
-        if (!uid)
-            return res
-                .status(401)
-                .json({ success: false, message: 'Unauthenticated.' });
-
-        const page = Math.max(
-            parseInt(String(req.query.page ?? '1'), 10) || 1,
-            1,
+        const usedResult = await pool.query(
+            `SELECT EXISTS (
+                SELECT 1
+                FROM public.passenger_subscriptions
+                WHERE passenger_id = $1
+                  AND trial_used = TRUE
+            ) AS used`,
+            [passenger.id],
         );
-        const limit = Math.min(
-            Math.max(parseInt(String(req.query.limit ?? '20'), 10) || 20, 1),
-            100,
-        );
-        const offset = (page - 1) * limit;
 
+        const trialUsedEver = usedResult.rows[0].used === true;
+
+        const subscriptionResult = await pool.query(
+            `SELECT
+                s.id,
+                s.plan_id,
+                s.status,
+                s.starts_at,
+                s.expires_at,
+                s.is_trial,
+                s.trial_used,
+                s.price_paid,
+                s.currency,
+                p.name AS plan_name,
+                p.type AS plan_type
+             FROM public.passenger_subscriptions s
+             LEFT JOIN public.subscription_plans p
+                ON p.id = s.plan_id
+             WHERE s.passenger_id = $1
+             ORDER BY s.created_at DESC, s.id DESC
+             LIMIT 1`,
+            [passenger.id],
+        );
+
+        if (subscriptionResult.rows.length === 0) {
+            return res.status(200).json({
+                success: true,
+                subscription: null,
+                trial_used: trialUsedEver,
+            });
+        }
+
+        const row = subscriptionResult.rows[0];
+        let status = String(row.status);
+
+        if (
+            (status === 'active' || status === 'trial') &&
+            row.expires_at &&
+            new Date(row.expires_at).getTime() <= Date.now()
+        ) {
+            status = 'expired';
+        }
+
+        return res.status(200).json({
+            success: true,
+            trial_used: trialUsedEver,
+            subscription: {
+                id: row.id,
+                plan_id: row.plan_id,
+                plan_name: row.plan_name ?? 'Subscription',
+                plan_type: row.plan_type ?? '',
+                status,
+                starts_at: row.starts_at,
+                expires_at: row.expires_at,
+                is_trial: row.is_trial,
+                trial_used: row.trial_used,
+                price_paid: Number(row.price_paid),
+                currency: row.currency,
+            },
+        });
+    } catch (error) {
+        console.error(
+            '[passenger-sub] /current:',
+            (error as Error).message,
+        );
+
+        return res.status(500).json({
+            success: false,
+            code: 'SUB_CURRENT_FAILED',
+            message: 'Unable to retrieve current subscription.',
+        });
+    }
+});
+
+/* -------------------------------------------------------------------------- */
+/* POST /trial                                                                */
+/* -------------------------------------------------------------------------- */
+
+router.post('/trial', verifyFirebaseToken, async (req: AuthReq, res) => {
+    const client = await pool.connect();
+
+    try {
+        const uid = getUid(req);
+
+        if (!uid) {
+            return res.status(401).json({
+                success: false,
+                code: 'AUTH_USER_MISSING',
+                message: 'Authenticated user not found.',
+            });
+        }
+
+        await client.query('BEGIN');
+
+        const passengerResult = await client.query(
+            `SELECT id
+             FROM public.passengers
+             WHERE firebase_uid = $1
+             LIMIT 1
+             FOR UPDATE`,
+            [uid],
+        );
+
+        if (passengerResult.rows.length === 0) {
+            await client.query('ROLLBACK');
+
+            return res.status(404).json({
+                success: false,
+                code: 'PASSENGER_NOT_FOUND',
+                message: 'Passenger not found.',
+            });
+        }
+
+        const passengerId = passengerResult.rows[0].id;
+
+        const usedResult = await client.query(
+            `SELECT 1
+             FROM public.passenger_subscriptions
+             WHERE passenger_id = $1
+               AND trial_used = TRUE
+             LIMIT 1`,
+            [passengerId],
+        );
+
+        if (usedResult.rows.length > 0) {
+            await client.query('ROLLBACK');
+
+            return res.status(409).json({
+                success: false,
+                code: 'TRIAL_ALREADY_USED',
+                message: 'Free trial already used.',
+            });
+        }
+
+        const activeResult = await client.query(
+            `SELECT 1
+             FROM public.passenger_subscriptions
+             WHERE passenger_id = $1
+               AND status IN ('trial', 'active')
+               AND (
+                    expires_at IS NULL
+                    OR expires_at > NOW()
+               )
+             LIMIT 1`,
+            [passengerId],
+        );
+
+        if (activeResult.rows.length > 0) {
+            await client.query('ROLLBACK');
+
+            return res.status(409).json({
+                success: false,
+                code: 'ALREADY_ACTIVE',
+                message: 'A subscription is already active.',
+            });
+        }
+
+        const planResult = await client.query(
+            `SELECT id, duration_days
+             FROM public.subscription_plans
+             WHERE type = 'trial'
+               AND is_active = TRUE
+             ORDER BY id
+             LIMIT 1`,
+        );
+
+        if (planResult.rows.length === 0) {
+            await client.query('ROLLBACK');
+
+            return res.status(503).json({
+                success: false,
+                code: 'NO_TRIAL_PLAN',
+                message: 'No trial plan configured.',
+            });
+        }
+
+        const plan = planResult.rows[0];
+        const days = Number(plan.duration_days);
+
+        if (!Number.isInteger(days) || days <= 0) {
+            throw new Error('Invalid trial plan duration.');
+        }
+
+        const insertResult = await client.query(
+            `INSERT INTO public.passenger_subscriptions
+                (
+                    passenger_id,
+                    plan_id,
+                    status,
+                    starts_at,
+                    expires_at,
+                    is_trial,
+                    trial_used,
+                    price_paid,
+                    currency
+                )
+             VALUES (
+                $1,
+                $2,
+                'trial',
+                NOW(),
+                NOW() + ($3 * INTERVAL '1 day'),
+                TRUE,
+                TRUE,
+                0,
+                'GHS'
+             )
+             RETURNING
+                id,
+                status,
+                starts_at,
+                expires_at,
+                is_trial,
+                trial_used`,
+            [passengerId, plan.id, days],
+        );
+
+        await client.query('COMMIT');
+
+        return res.status(201).json({
+            success: true,
+            subscription: insertResult.rows[0],
+        });
+    } catch (error) {
         try {
-            const passenger = await findPassenger(uid);
-            if (!passenger)
-                return res.status(404).json({
-                    success: false,
-                    message: 'Passenger profile not found.',
-                });
+            await client.query('ROLLBACK');
+        } catch {
+            // Ignore rollback errors.
+        }
 
-            const result = await pool.query(
-                `SELECT id, wallet_id, ride_id, type, amount, balance_before,
-                        balance_after, status, payment_method, provider, created_at
-                 FROM public.transactions
-                 WHERE passenger_id = $1::integer
-                 ORDER BY created_at DESC, id DESC
-                 LIMIT $2 OFFSET $3`,
-                [passenger.id, limit, offset],
-            );
+        console.error(
+            '[passenger-sub] /trial:',
+            (error as Error).message,
+        );
 
-            return res.json({ success: true, transactions: result.rows });
-        } catch (error) {
-            console.error('Transaction history failed:', error);
-            return res.status(500).json({
+        return res.status(500).json({
+            success: false,
+            code: 'TRIAL_FAILED',
+            message: 'Unable to activate free trial.',
+        });
+    } finally {
+        client.release();
+    }
+});
+
+/* -------------------------------------------------------------------------- */
+/* POST /initialize                                                           */
+/* -------------------------------------------------------------------------- */
+
+router.post('/initialize', verifyFirebaseToken, async (req: AuthReq, res) => {
+    let reference: string | null = null;
+    let paymentCreated = false;
+
+    try {
+        const uid = getUid(req);
+
+        if (!uid) {
+            return res.status(401).json({
                 success: false,
-                message: 'Failed to load transactions.',
+                code: 'AUTH_USER_MISSING',
+                message: 'Authenticated user not found.',
             });
         }
-    },
-);
 
-/* ==========================================================================
- * POST /passengers/wallet/pay — pay using existing wallet balance
- * ========================================================================== */
+        if (!PAYSTACK_SECRET) {
+            return res.status(503).json({
+                success: false,
+                code: 'PAYSTACK_NOT_CONFIGURED',
+                message: 'Payment service is not configured.',
+            });
+        }
 
-router.post(
-    '/passengers/wallet/pay',
-    verifyFirebaseToken,
-    async (req: AuthenticatedRequest, res: Response) => {
-        const uid = getAuthenticatedUid(req);
-        if (!uid)
-            return res
-                .status(401)
-                .json({ success: false, message: 'Unauthenticated.' });
+        const passenger = await passengerForUid(uid);
 
-        const rideId = Number(req.body?.ride_id);
-        if (!Number.isInteger(rideId) || rideId <= 0) {
+        if (!passenger) {
+            return res.status(404).json({
+                success: false,
+                code: 'PASSENGER_NOT_FOUND',
+                message: 'Passenger not found.',
+            });
+        }
+
+        // These names match your current Flutter service.
+        const planId = Number(req.body?.plan_id);
+
+        const provider = normalizeProvider(
+            String(req.body?.provider ?? ''),
+        );
+
+        const phone = String(
+            req.body?.phone ?? passenger.phone ?? '',
+        ).trim();
+
+        const phoneDigits = phone.replace(/\D/g, '');
+
+        if (!Number.isSafeInteger(planId) || planId <= 0) {
             return res.status(400).json({
                 success: false,
-                message: 'A valid ride_id is required.',
+                code: 'INVALID_PLAN',
+                message: 'A valid plan_id is required.',
             });
         }
 
+        if (!provider) {
+            return res.status(400).json({
+                success: false,
+                code: 'INVALID_PROVIDER',
+                message: 'Unsupported mobile money provider.',
+            });
+        }
+
+        if (phoneDigits.length < 10 || phoneDigits.length > 15) {
+            return res.status(400).json({
+                success: false,
+                code: 'INVALID_PHONE',
+                message: 'Please provide a valid mobile money number.',
+            });
+        }
+
+        const planResult = await pool.query(
+            `SELECT
+                id,
+                name,
+                type,
+                price,
+                currency,
+                duration_days
+             FROM public.subscription_plans
+             WHERE id = $1
+               AND is_active = TRUE
+             LIMIT 1`,
+            [planId],
+        );
+
+        if (planResult.rows.length === 0) {
+            return res.status(404).json({
+                success: false,
+                code: 'PLAN_NOT_FOUND',
+                message: 'Subscription plan not found.',
+            });
+        }
+
+        const plan = planResult.rows[0] as Plan;
+
+        if (String(plan.type).toLowerCase() === 'trial') {
+            return res.status(400).json({
+                success: false,
+                code: 'INVALID_PAID_PLAN',
+                message: 'Free trial plans cannot be purchased.',
+            });
+        }
+
+        const currency = normalizeCurrency(plan.currency);
+
+        if (currency !== 'GHS') {
+            return res.status(400).json({
+                success: false,
+                code: 'UNSUPPORTED_CURRENCY',
+                message: 'Mobile Money subscriptions currently support GHS only.',
+            });
+        }
+
+        const amount = Number(plan.price);
+        const amountPesewas = amountInPesewas(amount);
+
+        if (amountPesewas === null) {
+            return res.status(400).json({
+                success: false,
+                code: 'INVALID_PLAN_PRICE',
+                message: 'Subscription plan has an invalid price.',
+            });
+        }
+
+        const email =
+            String(passenger.email ?? '').trim() ||
+            `passenger_${passenger.id}@tegaara.app`;
+
+        reference = makeReference(uid);
+
+        // Create the payment records before contacting Paystack.
         const client = await pool.connect();
+
         try {
             await client.query('BEGIN');
 
-            const passengerResult = await client.query(
-                `SELECT id, full_name FROM public.passengers
-                 WHERE firebase_uid = $1::varchar LIMIT 1 FOR UPDATE`,
-                [uid],
-            );
-            if (!passengerResult.rows.length) {
-                await client.query('ROLLBACK');
-                return res.status(404).json({
-                    success: false,
-                    message: 'Passenger profile not found.',
-                });
-            }
-
-            const passenger = passengerResult.rows[0];
-
-            const rideResult = await client.query(
-                `SELECT id, passenger_id, driver_id, fare, payment_status
-                 FROM public.rides
-                 WHERE id = $1::integer AND passenger_id = $2::integer
-                 LIMIT 1 FOR UPDATE`,
-                [rideId, passenger.id],
-            );
-            if (!rideResult.rows.length) {
-                await client.query('ROLLBACK');
-                return res.status(404).json({
-                    success: false,
-                    message: 'Ride not found or does not belong to you.',
-                });
-            }
-
-            const ride = rideResult.rows[0];
-            if (ride.payment_status === 'paid') {
-                await client.query('ROLLBACK');
-                return res.json({
-                    success: true,
-                    alreadyPaid: true,
-                    message: 'Ride already paid.',
-                });
-            }
-            if (!ride.driver_id) {
-                await client.query('ROLLBACK');
-                return res.status(400).json({
-                    success: false,
-                    message: 'Ride has no assigned driver.',
-                });
-            }
-
-            const fare = amountToGHS(ride.fare);
-            if (fare <= 0) {
-                await client.query('ROLLBACK');
-                return res.status(400).json({
-                    success: false,
-                    message: 'Ride has no valid fare.',
-                });
-            }
-
-            const walletResult = await client.query(
-                `SELECT id, balance FROM public.wallets
-                 WHERE passenger_id = $1::integer LIMIT 1 FOR UPDATE`,
-                [passenger.id],
-            );
-            if (!walletResult.rows.length) {
-                await client.query('ROLLBACK');
-                return res.status(404).json({
-                    success: false,
-                    message: 'Wallet not found. Please create a wallet first.',
-                });
-            }
-
-            const wallet = walletResult.rows[0];
-            const before = Number(wallet.balance) || 0;
-            if (before < fare) {
-                await client.query('ROLLBACK');
-                return res.status(402).json({
-                    success: false,
-                    code: 'INSUFFICIENT_WALLET_BALANCE',
-                    message: `Insufficient balance. You have GH₵${before.toFixed(
-                        2,
-                    )} but need GH₵${fare.toFixed(2)}.`,
-                    balance: before,
-                    required: fare,
-                });
-            }
-
-            const after = Math.round((before - fare) * 100) / 100;
-            const commission = Math.min(FLAT_COMMISSION, fare);
-            const earnings = Math.max(0, fare - commission);
-
             await client.query(
-                `UPDATE public.wallets
-                 SET balance = $1::numeric,
-                     total_spent = COALESCE(total_spent, 0) + $2::numeric,
-                     last_transaction_at = NOW(),
-                     updated_at = NOW()
-                 WHERE id = $3::bigint`,
-                [after, fare, wallet.id],
-            );
-
-            const driverResult = await client.query(
-                `SELECT id FROM public.drivers WHERE uid = $1::varchar LIMIT 1`,
-                [ride.driver_id],
-            );
-            let driverBalance: number | null = null;
-
-            if (driverResult.rows.length) {
-                const driverId = driverResult.rows[0].id;
-                const dwResult = await client.query(
-                    `SELECT id, balance FROM public.driver_wallets
-                     WHERE driver_id = $1::bigint LIMIT 1 FOR UPDATE`,
-                    [driverId],
-                );
-
-                if (dwResult.rows.length) {
-                    const dw = dwResult.rows[0];
-                    const dbefore = Number(dw.balance) || 0;
-                    driverBalance =
-                        Math.round((dbefore + earnings) * 100) / 100;
-
-                    await client.query(
-                        `UPDATE public.driver_wallets
-                         SET balance = $1::numeric,
-                             last_transaction_at = NOW(),
-                             updated_at = NOW()
-                         WHERE id = $2::bigint`,
-                        [driverBalance, dw.id],
-                    );
-
-                    await client.query(
-                        `INSERT INTO public.driver_transactions (
-                            driver_id, wallet_id, ride_id, amount, type, status,
-                            balance_before, balance_after, transaction_reference,
-                            description, metadata, created_at, updated_at
-                         )
-                         VALUES (
-                            $1::bigint, $2::bigint, $3::integer, $4::numeric,
-                            'ride_earning', 'completed', $5::numeric, $6::numeric,
-                            $7::varchar, $8::text, $9::jsonb, NOW(), NOW()
-                         )`,
-                        [
-                            driverId,
-                            dw.id,
-                            rideId,
-                            earnings,
-                            dbefore,
-                            driverBalance,
-                            `WALLET-${rideId}-${Date.now()}`,
-                            `Earnings from ride #${rideId}`,
-                            JSON.stringify({
-                                ride_id: rideId,
-                                passenger_id: passenger.id,
-                                source: 'wallet',
-                            }),
-                        ],
-                    );
-                }
-            }
-
-            await client.query(
-                `INSERT INTO public.transactions (
-                    wallet_id, passenger_id, ride_id, type, amount,
-                    balance_before, balance_after, status, payment_method,
-                    description, created_at, updated_at
-                 )
+                `INSERT INTO public.passenger_subscription_payments
+                    (
+                        passenger_id,
+                        plan_id,
+                        reference,
+                        amount,
+                        currency,
+                        status,
+                        provider,
+                        channel,
+                        phone
+                    )
                  VALUES (
-                    $1::bigint, $2::integer, $3::integer, 'ride_payment',
-                    $4::numeric, $5::numeric, $6::numeric, 'completed',
-                    'wallet', $7::text, NOW(), NOW()
+                    $1, $2, $3, $4, $5,
+                    'pending', 'paystack', 'mobile_money', $6
                  )`,
                 [
-                    wallet.id,
                     passenger.id,
-                    rideId,
-                    fare,
-                    before,
-                    after,
-                    `Payment for ride #${rideId}`,
+                    planId,
+                    reference,
+                    amount,
+                    currency,
+                    phone,
                 ],
             );
 
             await client.query(
-                `UPDATE public.rides
-                 SET payment_status = 'paid',
-                     driver_earnings = $1::numeric,
-                     tegaara_commission = $2::numeric,
-                     paid_at = NOW(),
-                     updated_at = NOW()
-                 WHERE id = $3::integer`,
-                [earnings, commission, rideId],
+                `INSERT INTO public.paystack_transactions
+                    (
+                        reference,
+                        user_firebase_uid,
+                        purpose,
+                        amount,
+                        status,
+                        channel,
+                        provider,
+                        phone,
+                        passenger_id
+                    )
+                 VALUES (
+                    $1, $2, 'passenger_subscription', $3,
+                    'pending', 'mobile_money', $4, $5, $6
+                 )`,
+                [
+                    reference,
+                    uid,
+                    amount,
+                    provider,
+                    phone,
+                    passenger.id,
+                ],
             );
 
             await client.query('COMMIT');
-
-            void notifyDriverPaymentReceived(
-                ride.driver_id,
-                rideId,
-                earnings,
-                fare,
-                commission,
-            );
-
-            return res.json({
-                success: true,
-                rideId,
-                paymentStatus: 'paid',
-                amount: fare,
-                driverEarnings: earnings,
-                tegaaraCommission: commission,
-                newPassengerBalance: after,
-                newDriverBalance: driverBalance,
-                message: 'Payment processed successfully.',
-            });
+            paymentCreated = true;
         } catch (error) {
             try {
                 await client.query('ROLLBACK');
             } catch {
-                // ignore
+                // Ignore rollback errors.
             }
-            console.error('Wallet ride payment failed:', error);
-            return res
-                .status(500)
-                .json({ success: false, message: 'Failed to process payment.' });
+
+            throw error;
         } finally {
             client.release();
         }
-    },
-);
 
-/* ==========================================================================
- * SHARED PAYSTACK INITIALIZATION
- * ========================================================================== */
-
-async function initializePayment(
-    req: AuthenticatedRequest,
-    res: Response,
-    purpose: 'wallet_topup' | 'ride_payment',
-) {
-    const uid = getAuthenticatedUid(req);
-    if (!uid)
-        return res
-            .status(401)
-            .json({ success: false, message: 'Unauthenticated.' });
-
-    const providedPhone = String(req.body?.phone ?? '').trim();
-    const rawProvider = String(req.body?.provider ?? '').trim();
-    const provider = normalizeProvider(rawProvider);
-    const amountInput = Number(req.body?.amount);
-    const rideId = Number(req.body?.ride_id);
-
-    // Self-diagnosing provider gate: echo what we received so the client
-    // (and the developer) can see exactly which value failed validation.
-    if (!provider) {
-        return res.status(400).json({
-            success: false,
-            code: 'INVALID_PROVIDER',
-            message:
-                `Unsupported mobile money provider "${rawProvider || '(none)'}". ` +
-                `Allowed values: mtn, vod, atl.`,
-            receivedProvider: rawProvider || null,
-            allowedProviders: ['mtn', 'vod', 'atl'],
-        });
-    }
-
-    try {
-        const passenger = await findPassenger(uid);
-        if (!passenger) {
-            return res.status(404).json({
-                success: false,
-                message: 'Passenger profile not found.',
-            });
-        }
-
-        const phone =
-            providedPhone ||
-            String(passenger.mobile_money_number ?? '').trim() ||
-            String(passenger.phone ?? '').trim();
-
-        if (phone.length < 6) {
-            return res.status(400).json({
-                success: false,
-                code: 'PHONE_REQUIRED',
-                message:
-                    'No mobile money number on file. Add one to your profile ' +
-                    'or enter it manually.',
-            });
-        }
-
-        let walletId: number | null = null;
-        let amount = amountToGHS(amountInput);
-
-        if (purpose === 'wallet_topup') {
-            if (amount <= 0 || amount > 10000) {
-                return res.status(400).json({
-                    success: false,
-                    message: 'Enter a valid top-up amount.',
-                });
-            }
-
-            const walletResult = await pool.query(
-                `SELECT id FROM public.wallets WHERE passenger_id = $1::integer LIMIT 1`,
-                [passenger.id],
-            );
-            walletId = walletResult.rows[0]?.id ?? null;
-            if (!walletId) {
-                return res.status(404).json({
-                    success: false,
-                    message: 'Wallet not found. Please create a wallet first.',
-                });
-            }
-        } else {
-            if (!Number.isInteger(rideId) || rideId <= 0) {
-                return res.status(400).json({
-                    success: false,
-                    message: 'A valid ride_id is required.',
-                });
-            }
-
-            const rideResult = await pool.query(
-                `SELECT id, fare, payment_status
-                 FROM public.rides
-                 WHERE id = $1::integer AND passenger_id = $2::integer
-                 LIMIT 1`,
-                [rideId, passenger.id],
-            );
-            if (!rideResult.rows.length) {
-                return res.status(404).json({
-                    success: false,
-                    message: 'Ride not found or does not belong to you.',
-                });
-            }
-            if (rideResult.rows[0].payment_status === 'paid') {
-                return res.json({
-                    success: true,
-                    alreadyPaid: true,
-                    message: 'Ride already paid.',
-                });
-            }
-
-            amount = amountToGHS(rideResult.rows[0].fare);
-            if (amount <= 0) {
-                return res.status(400).json({
-                    success: false,
-                    message: 'Ride has no valid fare.',
-                });
-            }
-        }
-
-        const email =
-            (req.decodedToken as any)?.email ||
-            passenger.email ||
-            `passenger+${uid.slice(0, 8)}@tegaara.app`;
-        const reference = generateReference(
-            purpose === 'wallet_topup' ? 'topup' : 'ride',
-            uid,
-        );
-
-        await pool.query(
-            `INSERT INTO public.paystack_transactions (
-                reference, user_firebase_uid, purpose, amount, status,
-                channel, provider, phone, passenger_id, wallet_id, ride_id
-             )
-             VALUES (
-                $1::varchar, $2::varchar, $3::varchar, $4::numeric, 'pending',
-                'mobile_money', $5::varchar, $6::varchar,
-                $7::integer, $8::bigint, $9::integer
-             )`,
-            [
-                reference,
-                uid,
-                purpose,
-                amount,
-                provider,
-                phone,
-                passenger.id,
-                walletId,
-                purpose === 'ride_payment' ? rideId : null,
-            ],
-        );
-
-        const charge = await initializeMobileMoneyCharge({
-            email,
-            amountGHS: amount,
-            phone,
-            provider,
+        console.log('[passenger-sub] Initializing payment:', {
             reference,
-            metadata: {
-                purpose,
-                userFirebaseUid: uid,
-                passengerId: passenger.id,
-                ...(walletId ? { walletId } : {}),
-                ...(purpose === 'ride_payment' ? { rideId } : {}),
+            planId,
+            provider,
+            currency,
+            amountPesewas,
+        });
+
+        const charge = await paystackPost('/charge', {
+            email,
+            amount: amountPesewas,
+            currency,
+            reference,
+            mobile_money: {
+                phone,
+                provider,
             },
         });
 
-        const status = normaliseStatus(charge.status);
+        const chargeData = getPaystackData(charge.json);
+        const chargeStatus = String(
+            chargeData.status ?? '',
+        ).toLowerCase();
+
+        const chargeMessage = getPaystackMessage(
+            charge.json,
+            'Payment request submitted.',
+        );
+
+        // Save the complete Paystack response for debugging and reconciliation.
+        await pool.query(
+            `UPDATE public.passenger_subscription_payments
+             SET paystack_init = $1::jsonb,
+                 updated_at = NOW()
+             WHERE reference = $2`,
+            [JSON.stringify(charge.json), reference],
+        );
 
         await pool.query(
             `UPDATE public.paystack_transactions
-             SET status = $1::varchar,
-                 paystack_init = $2::jsonb,
+             SET paystack_init = $1::jsonb,
                  updated_at = NOW()
-             WHERE reference = $3::varchar`,
-            [status, JSON.stringify(charge.raw), reference],
+             WHERE reference = $2`,
+            [JSON.stringify(charge.json), reference],
         );
 
+        /*
+         * Paystack API-level rejection:
+         * The request itself was rejected. Do not treat it as a successful
+         * pending charge.
+         */
+        if (!charge.ok) {
+            const failure = paymentFailureResponse(
+                charge.json,
+                'Paystack could not initialize this payment.',
+            );
+
+            await markPaymentFailed(reference, failure.message);
+
+            return res.status(400).json({
+                success: false,
+                code: failure.code,
+                reference,
+                status: 'failed',
+                needs_otp: false,
+                message: failure.message,
+            });
+        }
+
+        /*
+         * Paystack accepted the request but the actual charge failed.
+         */
+        if (chargeStatus === 'failed') {
+            const failure = paymentFailureResponse(
+                charge.json,
+                chargeMessage,
+            );
+
+            await markPaymentFailed(reference, failure.message);
+
+            return res.status(400).json({
+                success: false,
+                code: failure.code,
+                reference,
+                status: 'failed',
+                needs_otp: false,
+                message: failure.message,
+            });
+        }
+
+        /*
+         * Charge reports success.
+         * Independently verify the transaction before activating.
+         */
+        if (chargeStatus === 'success') {
+            const verification = await paystackGet(
+                `/transaction/verify/${encodeURIComponent(reference)}`,
+            );
+
+            const verifiedData = getPaystackData(verification.json);
+
+            await pool.query(
+                `UPDATE public.passenger_subscription_payments
+                 SET paystack_verify = $1::jsonb,
+                     updated_at = NOW()
+                 WHERE reference = $2`,
+                [JSON.stringify(verification.json), reference],
+            );
+
+            await pool.query(
+                `UPDATE public.paystack_transactions
+                 SET paystack_verify = $1::jsonb,
+                     updated_at = NOW()
+                 WHERE reference = $2`,
+                [JSON.stringify(verification.json), reference],
+            );
+
+            if (
+                verification.ok &&
+                validatePaystackTransaction(verifiedData, {
+                    reference,
+                    amount,
+                    currency,
+                })
+            ) {
+                const activated = await activateFromReference(reference);
+
+                return res.status(200).json({
+                    success: activated.success,
+                    reference,
+                    needs_otp: false,
+                    status: activated.status,
+                    message: activated.message,
+                });
+            }
+
+            return res.status(200).json({
+                success: true,
+                reference,
+                needs_otp: false,
+                status: 'pending',
+                message: 'Payment is awaiting final verification.',
+            });
+        }
+
+        /*
+         * Paystack requires OTP.
+         */
+        if (chargeStatus === 'send_otp') {
+            return res.status(200).json({
+                success: true,
+                reference,
+                needs_otp: true,
+                status: 'pending',
+                message: chargeMessage ||
+                    'Enter the OTP sent to your phone.',
+            });
+        }
+
+        /*
+         * Customer must authorize the payment on their phone.
+         */
+        if (
+            chargeStatus === 'pay_offline' ||
+            chargeStatus === 'pending' ||
+            chargeStatus === ''
+        ) {
+            return res.status(200).json({
+                success: true,
+                reference,
+                needs_otp: false,
+                status: 'pending',
+                message: chargeMessage ||
+                    'Authorize the payment on your phone.',
+            });
+        }
+
+        // Unknown provider statuses must be reconciled by verification.
         return res.status(200).json({
-            success: status !== 'failed' && status !== 'reversed',
+            success: true,
             reference,
-            status,
-            displayText: statusMessage(status),
-            message: statusMessage(status),
-            amount,
-            phone,
-            provider,
-            ...(purpose === 'ride_payment' ? { rideId } : {}),
+            needs_otp: false,
+            status: 'pending',
+            message: chargeMessage,
         });
-    } catch (error: any) {
-        console.error(`Initialize ${purpose} failed:`, error);
-        // Surface the real error so the client stops guessing. If
-        // `paystackService.ts` throws "unknown mobile money provider",
-        // it will now be visible to the caller instead of being masked
-        // by a generic message.
-        return res.status(500).json({
+    } catch (error) {
+        console.error(
+            '[passenger-sub] /initialize:',
+            (error as Error).message,
+        );
+
+        /*
+         * A timeout may occur after Paystack has received the charge.
+         * Do not mark that payment failed or create a new reference.
+         */
+        if (paymentCreated && reference) {
+            return res.status(202).json({
+                success: true,
+                reference,
+                needs_otp: false,
+                status: 'pending',
+                message:
+                    'Payment status is being checked. Please do not start another payment yet.',
+            });
+        }
+
+        return res.status(502).json({
             success: false,
             code: 'INITIALIZE_FAILED',
-            message:
-                error?.message ??
-                'Could not initiate the Mobile Money payment. Please try again.',
+            message: 'Unable to initialize payment. Please try again.',
         });
     }
-}
+});
 
-router.post(
-    '/passengers/wallet/topup/initialize',
-    verifyFirebaseToken,
-    (req: AuthenticatedRequest, res: Response) =>
-        initializePayment(req, res, 'wallet_topup'),
-);
+/* -------------------------------------------------------------------------- */
+/* POST /submit-otp                                                           */
+/* -------------------------------------------------------------------------- */
 
-router.post(
-    '/passengers/wallet/pay/initialize',
-    verifyFirebaseToken,
-    (req: AuthenticatedRequest, res: Response) =>
-        initializePayment(req, res, 'ride_payment'),
-);
+router.post('/submit-otp', verifyFirebaseToken, async (req: AuthReq, res) => {
+    const uid = getUid(req);
 
-/* ==========================================================================
- * SHARED OTP SUBMISSION HANDLER
- * ========================================================================== */
-
-async function submitPaymentOtp(
-    req: AuthenticatedRequest,
-    res: Response,
-    purpose: 'wallet_topup' | 'ride_payment',
-) {
-    const uid = getAuthenticatedUid(req);
-    if (!uid)
-        return res
-            .status(401)
-            .json({ success: false, message: 'Unauthenticated.' });
+    if (!uid) {
+        return res.status(401).json({
+            success: false,
+            code: 'AUTH_USER_MISSING',
+            message: 'Authenticated user not found.',
+        });
+    }
 
     const reference = String(req.body?.reference ?? '').trim();
     const otp = String(req.body?.otp ?? '').trim();
 
-    if (!reference) {
-        return res
-            .status(400)
-            .json({ success: false, message: 'Reference is required.' });
-    }
-    if (!/^\d{4,8}$/.test(otp)) {
+    if (
+        !validReference(reference) ||
+        !/^\d{4,8}$/.test(otp)
+    ) {
         return res.status(400).json({
             success: false,
-            message: 'Enter a valid verification code.',
+            code: 'INVALID_FIELDS',
+            message: 'A valid payment reference and OTP are required.',
+        });
+    }
+
+    if (!PAYSTACK_SECRET) {
+        return res.status(503).json({
+            success: false,
+            code: 'PAYSTACK_NOT_CONFIGURED',
+            message: 'Payment service is not configured.',
         });
     }
 
     try {
-        const txResult = await pool.query(
-            `SELECT * FROM public.paystack_transactions
-             WHERE reference = $1::varchar
-               AND user_firebase_uid = $2::varchar
-               AND purpose = $3::varchar
-             LIMIT 1`,
-            [reference, uid, purpose],
-        );
+        const payment = await getPassengerPayment(reference, uid);
 
-        if (!txResult.rows.length) {
-            return res
-                .status(404)
-                .json({ success: false, message: 'Payment not found.' });
+        if (!payment) {
+            return res.status(404).json({
+                success: false,
+                code: 'TX_NOT_FOUND',
+                message: 'Payment not found.',
+            });
         }
 
-        const tx = txResult.rows[0];
-
-        if (tx.applied === true) {
-            return res.json({
+        if (payment.applied || payment.status === 'success') {
+            return res.status(200).json({
                 success: true,
                 status: 'success',
-                alreadyApplied: true,
-                ...(purpose === 'ride_payment' ? { rideId: tx.ride_id } : {}),
-                ...(purpose === 'wallet_topup'
-                    ? { newBalance: await getWalletBalance(tx.wallet_id) }
-                    : {}),
+                message: 'Subscription already activated.',
             });
         }
 
-        let submitted;
-        try {
-            submitted = await submitOtp({ reference, otp });
-        } catch {
-            return res.status(400).json({
+        if (payment.status !== 'pending') {
+            return res.status(409).json({
                 success: false,
-                status: 'send_otp',
-                code: 'OTP_SUBMISSION_FAILED',
-                message:
-                    'The verification code could not be accepted. Check the code and try again.',
+                code: 'PAYMENT_NOT_PENDING',
+                status: String(payment.status),
+                message: 'This payment cannot accept an OTP.',
             });
         }
 
-        const status = normaliseStatus(submitted.status);
+        const submit = await paystackPost(
+            '/charge/submit_otp',
+            { otp, reference },
+        );
+
+        const submitData = getPaystackData(submit.json);
+        const submitStatus = String(
+            submitData.status ?? '',
+        ).toLowerCase();
+
+        const submitMessage = getPaystackMessage(
+            submit.json,
+            'OTP verification failed.',
+        );
+
+        // Persist the provider response. Never persist the OTP itself.
+        await pool.query(
+            `UPDATE public.passenger_subscription_payments
+             SET paystack_verify = $1::jsonb,
+                 updated_at = NOW()
+             WHERE reference = $2`,
+            [JSON.stringify(submit.json), reference],
+        );
 
         await pool.query(
             `UPDATE public.paystack_transactions
-             SET status = $1::varchar,
-                 paystack_verify = $2::jsonb,
+             SET paystack_verify = $1::jsonb,
                  updated_at = NOW()
-             WHERE reference = $3::varchar
-               AND user_firebase_uid = $4::varchar
-               AND applied = FALSE`,
-            [status, JSON.stringify(submitted.raw), reference, uid],
+             WHERE reference = $1`,
+            [JSON.stringify(submit.json), reference],
         );
 
-        if (status === 'success') {
-            const result = await applySuccessfulPayment(
-                reference,
-                submitted.raw?.data ?? submitted.raw ?? {},
+        if (!submit.ok) {
+            const failure = paymentFailureResponse(
+                submit.json,
+                'OTP verification failed.',
             );
 
-            if (!result.applied) {
-                return res.status(503).json({
+            /*
+             * A failed OTP attempt does not always mean the underlying
+             * payment is permanently failed. Keep it pending for retry
+             * unless Paystack explicitly reports a failed charge.
+             */
+            if (submitStatus === 'failed') {
+                await markPaymentFailed(reference, failure.message);
+
+                return res.status(400).json({
                     success: false,
-                    status: 'pending',
-                    code: 'PAYMENT_CREDIT_PENDING',
-                    reference,
-                    message:
-                        'The payment may have been received, but account updating ' +
-                        'is not yet confirmed. Do not pay again; check the ' +
-                        'transaction status shortly.',
+                    status: 'failed',
+                    code: failure.code,
+                    message: failure.message,
                 });
             }
 
-            return res.json({
-                success: true,
-                status: 'success',
-                alreadyApplied: result.alreadyApplied,
-                ...(purpose === 'ride_payment' ? { rideId: tx.ride_id } : {}),
-                ...(purpose === 'wallet_topup'
-                    ? { newBalance: await getWalletBalance(tx.wallet_id) }
-                    : {}),
+            return res.status(400).json({
+                success: false,
+                status: 'pending',
+                code: failure.code,
+                message: failure.message,
             });
         }
 
-        if (status === 'failed' || status === 'reversed') {
+        if (
+            submitStatus === 'send_otp' ||
+            submitStatus === 'pending' ||
+            submitStatus === ''
+        ) {
             return res.status(200).json({
                 success: false,
-                status,
-                message: statusMessage(status),
+                status: 'pending',
+                code: 'OTP_REQUIRED',
+                message: submitMessage ||
+                    'OTP verification is still pending. Check the code and try again.',
             });
         }
 
-        return res.status(200).json({
-            success: true,
-            status,
-            message: statusMessage(status),
-        });
-    } catch (error: any) {
-        console.error('OTP submission failed:', error);
-        return res.status(500).json({
-            success: false,
-            code: 'OTP_SUBMISSION_FAILED',
-            message:
-                error?.message ?? 'Failed to submit verification code.',
-        });
-    }
-}
+        if (submitStatus === 'failed') {
+            const failure = paymentFailureResponse(
+                submit.json,
+                submitMessage,
+            );
 
-router.post(
-    '/passengers/wallet/topup/submit-otp',
-    verifyFirebaseToken,
-    (req: AuthenticatedRequest, res: Response) =>
-        submitPaymentOtp(req, res, 'wallet_topup'),
-);
+            await markPaymentFailed(reference, failure.message);
 
-router.post(
-    '/passengers/wallet/pay/submit-otp',
-    verifyFirebaseToken,
-    (req: AuthenticatedRequest, res: Response) =>
-        submitPaymentOtp(req, res, 'ride_payment'),
-);
+            return res.status(400).json({
+                success: false,
+                status: 'failed',
+                code: failure.code,
+                message: failure.message,
+            });
+        }
 
-/* ==========================================================================
- * SHARED VERIFICATION HANDLER
- * ========================================================================== */
-
-async function verifyPayment(
-    req: AuthenticatedRequest,
-    res: Response,
-    purpose: 'wallet_topup' | 'ride_payment',
-) {
-    const uid = getAuthenticatedUid(req);
-    if (!uid)
-        return res
-            .status(401)
-            .json({ success: false, message: 'Unauthenticated.' });
-
-    const reference = String(req.params.reference ?? '').trim();
-    if (!reference) {
-        return res
-            .status(400)
-            .json({ success: false, message: 'Reference is required.' });
-    }
-
-    try {
-        const txResult = await pool.query(
-            `SELECT * FROM public.paystack_transactions
-             WHERE reference = $1::varchar
-               AND user_firebase_uid = $2::varchar
-               AND purpose = $3::varchar
-             LIMIT 1`,
-            [reference, uid, purpose],
+        /*
+         * OTP submission is not proof of payment.
+         * Verify the actual transaction with Paystack.
+         */
+        const verification = await paystackGet(
+            `/transaction/verify/${encodeURIComponent(reference)}`,
         );
 
-        if (!txResult.rows.length) {
-            return res
-                .status(404)
-                .json({ success: false, message: 'Payment not found.' });
-        }
+        const verifiedData = getPaystackData(verification.json);
 
-        const tx = txResult.rows[0];
+        await pool.query(
+            `UPDATE public.passenger_subscription_payments
+             SET paystack_verify = $1::jsonb,
+                 updated_at = NOW()
+             WHERE reference = $2`,
+            [JSON.stringify(verification.json), reference],
+        );
 
-        if (tx.applied === true) {
-            return res.json({
-                success: true,
-                status: 'success',
-                alreadyApplied: true,
-                ...(purpose === 'ride_payment' ? { rideId: tx.ride_id } : {}),
-                ...(purpose === 'wallet_topup'
-                    ? { newBalance: await getWalletBalance(tx.wallet_id) }
-                    : {}),
+        await pool.query(
+            `UPDATE public.paystack_transactions
+             SET paystack_verify = $1::jsonb,
+                 updated_at = NOW()
+             WHERE reference = $1`,
+            [JSON.stringify(verification.json), reference],
+        );
+
+        const valid =
+            verification.ok &&
+            validatePaystackTransaction(verifiedData, {
+                reference,
+                amount: payment.amount,
+                currency: payment.currency,
+            });
+
+        if (!valid) {
+            return res.status(200).json({
+                success: false,
+                status: 'pending',
+                message: 'Payment is awaiting final verification.',
             });
         }
 
-        let verified;
+        const activated = await activateFromReference(reference);
+
+        return res.status(200).json({
+            success: activated.success,
+            status: activated.status,
+            message: activated.message,
+        });
+    } catch (error) {
+        console.error(
+            '[passenger-sub] /submit-otp:',
+            (error as Error).message,
+        );
+
+        return res.status(502).json({
+            success: false,
+            code: 'OTP_SUBMIT_FAILED',
+            message: 'Unable to process OTP with the payment provider.',
+        });
+    }
+});
+
+/* -------------------------------------------------------------------------- */
+/* GET /verify/:reference                                                     */
+/* -------------------------------------------------------------------------- */
+
+/**
+ * IMPORTANT:
+ * This is GET, matching your Flutter ApiConfig:
+ * passengerSubscriptionVerify(reference)
+ */
+router.get(
+    '/verify/:reference',
+    verifyFirebaseToken,
+    async (req: AuthReq, res) => {
         try {
-            verified = await verifyTransaction(reference);
-        } catch {
+            const uid = getUid(req);
+
+            if (!uid) {
+                return res.status(401).json({
+                    success: false,
+                    code: 'AUTH_USER_MISSING',
+                    message: 'Authenticated user not found.',
+                });
+            }
+
+            if (!PAYSTACK_SECRET) {
+                return res.status(503).json({
+                    success: false,
+                    code: 'PAYSTACK_NOT_CONFIGURED',
+                    message: 'Payment service is not configured.',
+                });
+            }
+
+            const reference = String(
+                req.params.reference ?? '',
+            ).trim();
+
+            if (!validReference(reference)) {
+                return res.status(400).json({
+                    success: false,
+                    code: 'INVALID_REFERENCE',
+                    message: 'Invalid payment reference.',
+                });
+            }
+
+            // Check ownership before contacting Paystack.
+            const payment = await getPassengerPayment(reference, uid);
+
+            if (!payment) {
+                return res.status(404).json({
+                    success: false,
+                    code: 'TX_NOT_FOUND',
+                    message: 'Payment not found.',
+                });
+            }
+
+            if (payment.applied || payment.status === 'success') {
+                return res.status(200).json({
+                    success: true,
+                    status: 'success',
+                    message: 'Subscription already activated.',
+                });
+            }
+
+            if (payment.status !== 'pending') {
+                return res.status(200).json({
+                    success: false,
+                    status: payment.status,
+                    message: 'Payment is no longer pending.',
+                });
+            }
+
+            const verification = await paystackGet(
+                `/transaction/verify/${encodeURIComponent(reference)}`,
+            );
+
+            const data = getPaystackData(verification.json);
+
+            const status = String(
+                data.status ?? '',
+            ).toLowerCase();
+
+            const message = getPaystackMessage(
+                verification.json,
+                'Payment is still processing.',
+            );
+
+            await pool.query(
+                `UPDATE public.passenger_subscription_payments
+                 SET paystack_verify = $1::jsonb,
+                     updated_at = NOW()
+                 WHERE reference = $2`,
+                [JSON.stringify(verification.json), reference],
+            );
+
+            await pool.query(
+                `UPDATE public.paystack_transactions
+                 SET paystack_verify = $1::jsonb,
+                     updated_at = NOW()
+                 WHERE reference = $2`,
+                [JSON.stringify(verification.json), reference],
+            );
+
+            /*
+             * Paystack verification API itself rejected the request.
+             * This is not proof that the customer payment failed.
+             */
+            if (!verification.ok) {
+                return res.status(200).json({
+                    success: true,
+                    status: 'pending',
+                    message: 'Payment verification is temporarily unavailable. Please wait.',
+                });
+            }
+
+            if (status === 'success') {
+                const valid = validatePaystackTransaction(
+                    data,
+                    {
+                        reference,
+                        amount: payment.amount,
+                        currency: payment.currency,
+                    },
+                );
+
+                if (!valid) {
+                    console.error(
+                        '[passenger-sub] Paystack verification mismatch:',
+                        reference,
+                    );
+
+                    return res.status(409).json({
+                        success: false,
+                        code: 'PAYMENT_VALIDATION_FAILED',
+                        status: 'pending',
+                        message: 'Payment details could not be verified.',
+                    });
+                }
+
+                const activated = await activateFromReference(reference);
+
+                return res.status(200).json({
+                    success: activated.success,
+                    status: activated.status,
+                    message: activated.message,
+                });
+            }
+
+            if (
+                status === 'send_otp' ||
+                status === 'otp'
+            ) {
+                return res.status(200).json({
+                    success: true,
+                    status: 'send_otp',
+                    needs_otp: true,
+                    message: message ||
+                        'Enter the OTP sent to your phone.',
+                });
+            }
+
+            if (
+                status === 'failed' ||
+                status === 'reversed'
+            ) {
+                const failure = paymentFailureResponse(
+                    verification.json,
+                    message,
+                );
+
+                await markPaymentFailed(
+                    reference,
+                    failure.message,
+                );
+
+                return res.status(200).json({
+                    success: false,
+                    status: 'failed',
+                    code: failure.code === 'CHARGE_FAILED'
+                        ? 'VERIFY_FAILED'
+                        : failure.code,
+                    message: failure.message,
+                });
+            }
+
             return res.status(200).json({
                 success: true,
                 status: 'pending',
-                message: statusMessage('pending'),
-                reference,
+                message: message || 'Payment is still processing.',
             });
-        }
-
-        const status = normaliseStatus(verified.status);
-        const paystackData = verified.raw?.data ?? verified.raw ?? {};
-
-        if (status === 'success') {
-            const result = await applySuccessfulPayment(
-                reference,
-                paystackData,
+        } catch (error) {
+            console.error(
+                '[passenger-sub] /verify:',
+                (error as Error).message,
             );
 
-            if (!result.applied) {
-                return res.status(503).json({
-                    success: false,
-                    status: 'pending',
-                    code: 'PAYMENT_CREDIT_PENDING',
-                    reference,
-                    message:
-                        'Payment confirmation was received, but the account ' +
-                        'update is not yet confirmed. Do not pay again; check ' +
-                        'the status shortly.',
-                });
-            }
-
-            return res.json({
-                success: true,
-                status: 'success',
-                alreadyApplied: result.alreadyApplied,
-                ...(purpose === 'ride_payment' ? { rideId: tx.ride_id } : {}),
-                ...(purpose === 'wallet_topup'
-                    ? { newBalance: result.newBalance }
-                    : {}),
-            });
-        }
-
-        if (status === 'failed' || status === 'reversed') {
-            await pool.query(
-                `UPDATE public.paystack_transactions
-                 SET status = $1::varchar,
-                     paystack_verify = $2::jsonb,
-                     updated_at = NOW()
-                 WHERE reference = $3::varchar AND applied = FALSE`,
-                [status, JSON.stringify(verified.raw), reference],
-            );
-
-            return res.status(200).json({
+            return res.status(502).json({
                 success: false,
-                status,
-                message: statusMessage(status),
+                code: 'VERIFY_FAILED',
+                message: 'Unable to verify payment status.',
             });
         }
-
-        await pool.query(
-            `UPDATE public.paystack_transactions
-             SET status = $1::varchar,
-                 paystack_verify = $2::jsonb,
-                 updated_at = NOW()
-             WHERE reference = $3::varchar AND applied = FALSE`,
-            [status, JSON.stringify(verified.raw), reference],
-        );
-
-        return res.status(200).json({
-            success: true,
-            status,
-            reference,
-            message: statusMessage(status),
-        });
-    } catch (error: any) {
-        console.error('Payment verification failed:', error);
-        return res.status(500).json({
-            success: false,
-            code: 'PAYMENT_VERIFY_FAILED',
-            message:
-                error?.message ??
-                'Failed to verify payment. Please try again.',
-        });
-    }
-}
-
-router.get(
-    '/passengers/wallet/topup/verify/:reference',
-    verifyFirebaseToken,
-    (req: AuthenticatedRequest, res: Response) =>
-        verifyPayment(req, res, 'wallet_topup'),
+    },
 );
-
-router.get(
-    '/passengers/wallet/pay/verify/:reference',
-    verifyFirebaseToken,
-    (req: AuthenticatedRequest, res: Response) =>
-        verifyPayment(req, res, 'ride_payment'),
-);
-
-/* OTP save/fetch routes intentionally removed.
- * Never store or return OTPs from your database. */
 
 export default router;
