@@ -214,8 +214,8 @@ function resolvePaystackFailure(
     if (insufficientFunds) {
         return {
             code: 'INSUFFICIENT_FUNDS',
-            message:
-                'Insufficient balance or Mobile Money transaction limit reached. Please check your wallet balance and transaction limits, then try again.',
+            // CLEAN MESSAGE HERE (Removed Paystack jargon)
+            message: 'Insufficient amount in your wallet. Please top up and try again.',
             insufficientFunds: true,
         };
     }
@@ -914,176 +914,175 @@ router.post(
     },
 );
 
-// ── GET /verify/:reference ───────────────────────────────────────────
+// ── VERIFY HANDLER (Supports both GET and POST) ──────────────────────
 
-router.get(
-    '/verify/:reference',
-    requireDriver,
-    async (req: AuthedRequest, res: Response) => {
-        try {
-            const reference = firstParam(
-                req.params.reference,
+const verifyHandler = async (req: AuthedRequest, res: Response) => {
+    try {
+        const reference = firstParam(
+            req.params.reference,
+        );
+
+        if (!reference) {
+            return res.status(400).json({
+                success: false,
+                status: 'failed',
+                message: 'Missing payment reference.',
+            });
+        }
+
+        // Find the payment and confirm ownership.
+        const payment = await pool.query(
+            `SELECT status, plan_id
+               FROM public.driver_subscription_payments
+              WHERE reference = $1
+                AND driver_id = $2
+              LIMIT 1`,
+            [reference, req.driverId!],
+        );
+
+        if (payment.rows.length === 0) {
+            return res.status(404).json({
+                success: false,
+                status: 'failed',
+                message: 'Payment reference not found.',
+            });
+        }
+
+        if (payment.rows[0].status === 'success') {
+            const subscription = await loadSubscription(
+                req.driverId!,
             );
-
-            if (!reference) {
-                return res.status(400).json({
-                    success: false,
-                    status: 'failed',
-                    message: 'Missing payment reference.',
-                });
-            }
-
-            // Find the payment and confirm ownership.
-            const payment = await pool.query(
-                `SELECT status, plan_id
-                   FROM public.driver_subscription_payments
-                  WHERE reference = $1
-                    AND driver_id = $2
-                  LIMIT 1`,
-                [reference, req.driverId!],
-            );
-
-            if (payment.rows.length === 0) {
-                return res.status(404).json({
-                    success: false,
-                    status: 'failed',
-                    message: 'Payment reference not found.',
-                });
-            }
-
-            if (payment.rows[0].status === 'success') {
-                const subscription = await loadSubscription(
-                    req.driverId!,
-                );
-
-                return res.status(200).json({
-                    success: true,
-                    status: 'success',
-                    alreadyApplied: true,
-                    subscription,
-                });
-            }
-
-            if (payment.rows[0].status === 'failed') {
-                return res.status(200).json({
-                    success: false,
-                    status: 'failed',
-                    code: 'PAYMENT_FAILED',
-                    reference,
-                    message:
-                        'This payment attempt failed. Please start a new payment.',
-                });
-            }
-
-            // Ask Paystack for the current charge status.
-            const check = await paystackRequest(
-                `/charge/${encodeURIComponent(reference)}`,
-                'GET',
-            );
-
-            const data = check.data?.data ?? {};
-            const status = String(data.status || '').toLowerCase();
-
-            const failure = resolvePaystackFailure(check);
-
-            // Provider has explicitly rejected the payment.
-            if (failure.insufficientFunds) {
-                await markDriverPaymentFailed(
-                    reference,
-                    req.driverId!,
-                );
-
-                return res.status(402).json({
-                    success: false,
-                    status: 'failed',
-                    code: 'INSUFFICIENT_FUNDS',
-                    reference,
-                    message: failure.message,
-                });
-            }
-
-            // Do not mark a payment failed just because the Paystack
-            // verification API itself returned an error.
-            if (!check.ok) {
-                return res.status(200).json({
-                    success: false,
-                    status: 'pending',
-                    code: 'PAYMENT_VERIFICATION_PENDING',
-                    reference,
-                    message:
-                        check.data?.message ||
-                        'Could not confirm the payment yet. Please try again.',
-                });
-            }
-
-            if (
-                status === 'success' ||
-                status === 'successful' ||
-                status === 'completed'
-            ) {
-                return await finalizeSuccessfulCharge(
-                    reference,
-                    req.driverId!,
-                    res,
-                    payment.rows[0].plan_id,
-                );
-            }
-
-            if (
-                status === 'send_otp' ||
-                status === 'send-otp'
-            ) {
-                return res.status(200).json({
-                    success: false,
-                    status: 'send_otp',
-                    needs_otp: true,
-                    reference,
-                    message: data.display_text || '',
-                });
-            }
-
-            if (status === 'failed' || status === 'reversed') {
-                await markDriverPaymentFailed(
-                    reference,
-                    req.driverId!,
-                );
-
-                return res.status(200).json({
-                    success: false,
-                    status: 'failed',
-                    code: failure.code,
-                    reference,
-                    message:
-                        data.display_text ||
-                        data.gateway_response ||
-                        data.message ||
-                        'Payment failed.',
-                });
-            }
 
             return res.status(200).json({
+                success: true,
+                status: 'success',
+                alreadyApplied: true,
+                subscription,
+            });
+        }
+
+        if (payment.rows[0].status === 'failed') {
+            return res.status(200).json({
                 success: false,
-                status: status || 'pending',
+                status: 'failed',
+                code: 'PAYMENT_FAILED',
+                reference,
+                message:
+                    'This payment attempt failed. Please start a new payment.',
+            });
+        }
+
+        // Ask Paystack for the current charge status.
+        const check = await paystackRequest(
+            `/charge/${encodeURIComponent(reference)}`,
+            'GET',
+        );
+
+        const data = check.data?.data ?? {};
+        const status = String(data.status || '').toLowerCase();
+
+        const failure = resolvePaystackFailure(check);
+
+        // Provider has explicitly rejected the payment.
+        if (failure.insufficientFunds) {
+            await markDriverPaymentFailed(
+                reference,
+                req.driverId!,
+            );
+
+            return res.status(402).json({
+                success: false,
+                status: 'failed',
+                code: 'INSUFFICIENT_FUNDS',
+                reference,
+                message: failure.message, // Clean message applied here
+            });
+        }
+
+        // Do not mark a payment failed just because the Paystack
+        // verification API itself returned an error.
+        if (!check.ok) {
+            return res.status(200).json({
+                success: false,
+                status: 'pending',
+                code: 'PAYMENT_VERIFICATION_PENDING',
                 reference,
                 message:
                     check.data?.message ||
-                    'Payment is pending. Please wait.',
-            });
-        } catch (err: any) {
-            console.error(
-                '❌ /verify:',
-                err?.message ?? err,
-            );
-
-            return res.status(500).json({
-                success: false,
-                status: 'pending',
-                code: 'PAYMENT_VERIFICATION_ERROR',
-                message: 'Could not verify payment.',
+                    'Could not confirm the payment yet. Please try again.',
             });
         }
-    },
-);
+
+        if (
+            status === 'success' ||
+            status === 'successful' ||
+            status === 'completed'
+        ) {
+            return await finalizeSuccessfulCharge(
+                reference,
+                req.driverId!,
+                res,
+                payment.rows[0].plan_id,
+            );
+        }
+
+        if (
+            status === 'send_otp' ||
+            status === 'send-otp'
+        ) {
+            return res.status(200).json({
+                success: false,
+                status: 'send_otp',
+                needs_otp: true,
+                reference,
+                message: data.display_text || '',
+            });
+        }
+
+        if (status === 'failed' || status === 'reversed') {
+            await markDriverPaymentFailed(
+                reference,
+                req.driverId!,
+            );
+
+            return res.status(200).json({
+                success: false,
+                status: 'failed',
+                code: failure.code,
+                reference,
+                message:
+                    data.display_text ||
+                    data.gateway_response ||
+                    data.message ||
+                    'Payment failed.',
+            });
+        }
+
+        return res.status(200).json({
+            success: false,
+            status: status || 'pending',
+            reference,
+            message:
+                check.data?.message ||
+                'Payment is pending. Please wait.',
+        });
+    } catch (err: any) {
+        console.error(
+            '❌ /verify:',
+            err?.message ?? err,
+        );
+
+        return res.status(500).json({
+            success: false,
+            status: 'pending',
+            code: 'PAYMENT_VERIFICATION_ERROR',
+            message: 'Could not verify payment.',
+        });
+    }
+};
+
+router.get('/verify/:reference', requireDriver, verifyHandler);
+router.post('/verify/:reference', requireDriver, verifyHandler);
 
 // ── Finalize successful payment ──────────────────────────────────────
 
