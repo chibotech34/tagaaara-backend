@@ -33,9 +33,12 @@ export interface AdminUser {
 }
 
 /**
- * NEW: The passenger row that `verifyFirebaseToken` attaches when the
+ * The passenger row that `verifyFirebaseToken` attaches when the
  * caller is a passenger. Handlers on passenger routes should read from
  * `req.passenger` (NOT `req.adminUser`).
+ *
+ * `passengers` uses `firebase_uid` + `account_status` (confirmed by the
+ * database schema).
  */
 export interface PassengerUser {
     id: number;
@@ -50,35 +53,40 @@ export interface PassengerUser {
 }
 
 /**
- * NEW: The driver row that `verifyFirebaseToken` attaches when the
+ * The driver row that `verifyFirebaseToken` attaches when the
  * caller is a driver. Handlers on driver routes should read from
  * `req.driver` (NOT `req.adminUser`).
+ *
+ * NOTE: `drivers` stores the Firebase identifier in a column named `uid`,
+ * NOT `firebase_uid`. `lookupDriver` aliases it to `firebase_uid` so this
+ * shape stays uniform across the three roles. `drivers` also has no
+ * `account_status` column — approval is gated on `status = 'approved'`
+ * (the value written by the `auto_approve_new_driver()` trigger).
  */
 export interface DriverUser {
     id: number;
-    firebase_uid: string;
+    firebase_uid: string; // aliased from drivers.uid
     full_name: string | null;
     phone: string | null;
     email: string | null;
-    status: string | null;
+    status: string | null; // 'pending' | 'approved' | 'rejected' | 'suspended' | 'deactivated'
     is_online: boolean | null;
     is_available: boolean | null;
     registration_number: string | null;
-    account_status?: string | null;
     [key: string]: unknown;
 }
 
-/** NEW: Which role the middleware resolved for this request. */
+/** Which role the middleware resolved for this request. */
 export type AuthRole = 'admin' | 'passenger' | 'driver';
 
 export interface AuthenticatedRequest extends Request {
     decodedToken?: DecodedFirebaseToken;
     adminUser?: AdminUser;
-    /** NEW: set when the caller is a passenger (on non-admin paths). */
+    /** Set when the caller is a passenger (on non-admin paths). */
     passenger?: PassengerUser;
-    /** NEW: set when the caller is a driver (on non-admin paths). */
+    /** Set when the caller is a driver (on non-admin paths). */
     driver?: DriverUser;
-    /** NEW: which of the three roles was resolved. */
+    /** Which of the three roles was resolved. */
     authRole?: AuthRole;
 }
 
@@ -123,7 +131,7 @@ const hasAnyRole = (token: DecodedFirebaseToken, roles: string[]): boolean => {
 };
 
 /* -------------------------------------------------------------------------- */
-/*                       PATH CLASSIFICATION  (NEW)                           */
+/*                       PATH CLASSIFICATION                                  */
 /* -------------------------------------------------------------------------- */
 //
 // Role classification for the auth middleware.
@@ -210,7 +218,7 @@ const isAdminOnlyPath = (fullPath: string): boolean => {
 };
 
 /* -------------------------------------------------------------------------- */
-/*                    Token verification primitive (NEW)                      */
+/*                    Token verification primitive                            */
 /* -------------------------------------------------------------------------- */
 //
 // Extracted so the same primitive can be reused by verifyFirebaseToken
@@ -285,7 +293,7 @@ const verifyFirebaseIdToken = async (
 };
 
 /* -------------------------------------------------------------------------- */
-/*                       Role lookups  (NEW)                                  */
+/*                       Role lookups                                         */
 /* -------------------------------------------------------------------------- */
 
 const lookupAdmin = async (uid: string): Promise<AdminUser | null> => {
@@ -332,12 +340,22 @@ const lookupPassenger = async (uid: string): Promise<PassengerUser | null> => {
     return result.rows[0] ?? null;
 };
 
+/**
+ * `public.drivers` stores the Firebase UID in `uid` (not `firebase_uid`),
+ * and approval status in `status` (not `account_status`). The previous
+ * version of this function queried `firebase_uid` and the resulting
+ * `column does not exist` error was silently swallowed, so every driver
+ * request through `verifyFirebaseToken` resolved to USER_NOT_REGISTERED.
+ *
+ * `uid` is aliased to `firebase_uid` so the returned shape matches the
+ * uniform `DriverUser` interface used across the codebase.
+ */
 const lookupDriver = async (uid: string): Promise<DriverUser | null> => {
     const result = await pool.query<DriverUser>(
         `
         SELECT
             id,
-            firebase_uid,
+            uid AS firebase_uid,
             full_name,
             phone,
             email,
@@ -346,7 +364,7 @@ const lookupDriver = async (uid: string): Promise<DriverUser | null> => {
             is_available,
             registration_number
         FROM public.drivers
-        WHERE firebase_uid = $1
+        WHERE uid = $1
         LIMIT 1
         `,
         [uid],
@@ -459,12 +477,21 @@ export const verifyFirebaseToken = async (
         //     wallet, etc.): resolve whichever role matches.
         //
         //     Parallel lookups keep this cheap — each is a single-row,
-        //     indexed query against `firebase_uid`.
+        //     indexed query against the Firebase UID column for that
+        //     table.
+        //
+        //     IMPORTANT: do NOT `.catch(() => null)` these lookups.
+        //     A `SELECT … LIMIT 1` with no match simply returns
+        //     `rows.length === 0` — it never throws. The only thing a
+        //     `.catch` swallows is a real error (bad column name,
+        //     connection failure), which used to silently downgrade
+        //     every caller to USER_NOT_REGISTERED. Let those surface as
+        //     AUTH_DATABASE_ERROR instead.
         // ============================================================
         const [admin, passenger, driver] = await Promise.all([
-            lookupAdmin(decodedToken.uid).catch(() => null),
-            lookupPassenger(decodedToken.uid).catch(() => null),
-            lookupDriver(decodedToken.uid).catch(() => null),
+            lookupAdmin(decodedToken.uid),
+            lookupPassenger(decodedToken.uid),
+            lookupDriver(decodedToken.uid),
         ]);
 
         // Attach every matching row so route handlers can read the one
@@ -573,7 +600,7 @@ export const requireAdmin = (
 };
 
 /**
- * NEW: Requires the caller to be an active passenger.
+ * Requires the caller to be an active passenger.
  *
  * Mount AFTER `verifyFirebaseToken`. Passenger routes should use this so
  * that a stray admin call to a passenger-only endpoint fails clearly
@@ -607,11 +634,18 @@ export const requirePassenger = (
 };
 
 /**
- * NEW: Requires the caller to be an active driver.
+ * Requires the caller to be an approved driver.
  *
- * Driver records may or may not carry an `account_status` column. If they
- * do, we honour it; if not, we defer to the driver-side route handlers
- * (which already gate on `status = 'approved'` etc.).
+ * `public.drivers` has no `account_status` column — approval status lives
+ * in `status`, whose valid values are ('pending', 'approved', 'rejected',
+ * 'suspended', 'deactivated') as written by the `auto_approve_new_driver()`
+ * trigger. The previous version of this guard read `account_status`, which
+ * is `undefined` on every driver row and therefore silently disabled the
+ * check.
+ *
+ * Note: this is a defence-in-depth guard on top of the wallet /
+ * minimum-balance checks already enforced by `enforce_driver_minimum_balance()`.
+ * It does NOT inspect wallet balance; that is handled at accept time.
  */
 export const requireDriver = (
     req: AuthenticatedRequest,
@@ -627,12 +661,19 @@ export const requireDriver = (
         return;
     }
 
-    const status = String(req.driver.account_status ?? '').toLowerCase();
-    if (status && status !== 'active') {
+    const status = String(req.driver.status ?? '').toLowerCase();
+
+    // `status` is nullable in the schema, but the `auto_approve_new_driver`
+    // trigger coerces NULL / unknown values to 'approved' on insert, so a
+    // normal row will always have a value. If the column happens to be
+    // NULL on a legacy row, defer to the route handler (as the old code
+    // intended) rather than rejecting.
+    if (status && status !== 'approved') {
         res.status(403).json({
             success: false,
-            message: 'Your driver account is not active.',
+            message: `Your driver account is not approved (status: ${status}).`,
             code: 'DRIVER_ACCOUNT_INACTIVE',
+            status,
         });
         return;
     }
@@ -697,7 +738,7 @@ export const verifyFirebaseTokenAndRequireAdmin = async (
 };
 
 /**
- * NEW convenience: verify the Firebase token AND require passenger.
+ * Convenience: verify the Firebase token AND require passenger.
  */
 export const verifyFirebaseTokenAndRequirePassenger = async (
     req: AuthenticatedRequest,
@@ -710,7 +751,7 @@ export const verifyFirebaseTokenAndRequirePassenger = async (
 };
 
 /**
- * NEW convenience: verify the Firebase token AND require driver.
+ * Convenience: verify the Firebase token AND require driver.
  */
 export const verifyFirebaseTokenAndRequireDriver = async (
     req: AuthenticatedRequest,
