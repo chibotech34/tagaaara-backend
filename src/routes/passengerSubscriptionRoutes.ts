@@ -270,6 +270,7 @@ function resolvePaystackFailureCode(data: Record<string, any> | undefined, messa
     return detectPaymentFailureCode(`${rawCode} ${message}`);
 }
 
+// ── UPDATED: Clean, user-friendly message ──
 function friendlyInsufficientFundsMessage(data: Record<string, any> | undefined, fallback: string): string {
     const rawCode = String(data?.code ?? '').toLowerCase();
     const rawMessage = String(fallback ?? '').toLowerCase();
@@ -277,14 +278,16 @@ function friendlyInsufficientFundsMessage(data: Record<string, any> | undefined,
     if (
         rawCode.includes('low_balance_or_payee_limit_reached_or_not_allowed') ||
         rawMessage.includes('low_balance_or_payee_limit_reached_or_not_allowed') ||
-        rawMessage.includes('insufficient_funds')
+        rawMessage.includes('insufficient_funds') ||
+        rawMessage.includes('insufficient') ||
+        rawMessage.includes('no fund') ||
+        rawMessage.includes('not enough') ||
+        rawMessage.includes('balance is low') ||
+        rawMessage.includes('not sufficient')
     ) {
-        return (
-            'Your Mobile Money wallet does not have enough funds, or your ' +
-            'payee limit has been reached. Please top up or check your ' +
-            'transaction limits and try again.'
-        );
+        return 'Insufficient amount in your wallet. Please top up and try again.';
     }
+
     return fallback;
 }
 
@@ -679,7 +682,6 @@ router.post('/submit-otp', verifyFirebaseToken, async (req: AuthReq, res) => {
         const submitStatus = String(submitData.status ?? '').toLowerCase();
         const submitMessage = getPaystackMessage(submit.json, 'OTP verification failed.');
 
-        // FIXED SQL PARAMETER BUG HERE ($1 -> $2)
         await pool.query(`UPDATE public.passenger_subscription_payments SET paystack_verify = $1::jsonb, updated_at = NOW() WHERE reference = $2`, [JSON.stringify(submit.json), reference]);
         await pool.query(`UPDATE public.paystack_transactions SET paystack_verify = $1::jsonb, updated_at = NOW() WHERE reference = $2`, [JSON.stringify(submit.json), reference]);
 
@@ -705,7 +707,6 @@ router.post('/submit-otp', verifyFirebaseToken, async (req: AuthReq, res) => {
         const verification = await paystackGet(`/transaction/verify/${encodeURIComponent(reference)}`);
         const verifiedData = getPaystackData(verification.json);
 
-        // FIXED SQL PARAMETER BUG HERE ($1 -> $2)
         await pool.query(`UPDATE public.passenger_subscription_payments SET paystack_verify = $1::jsonb, updated_at = NOW() WHERE reference = $2`, [JSON.stringify(verification.json), reference]);
         await pool.query(`UPDATE public.paystack_transactions SET paystack_verify = $1::jsonb, updated_at = NOW() WHERE reference = $2`, [JSON.stringify(verification.json), reference]);
 
@@ -745,7 +746,6 @@ const verifyHandler = async (req: AuthReq, res: Response) => {
         const status = String(data.status ?? '').toLowerCase();
         const message = getPaystackMessage(verification.json, 'Payment is still processing.');
 
-        // FIXED SQL PARAMETER BUG HERE ($1 -> $2)
         await pool.query(`UPDATE public.passenger_subscription_payments SET paystack_verify = $1::jsonb, updated_at = NOW() WHERE reference = $2`, [JSON.stringify(verification.json), reference]);
         await pool.query(`UPDATE public.paystack_transactions SET paystack_verify = $1::jsonb, updated_at = NOW() WHERE reference = $2`, [JSON.stringify(verification.json), reference]);
 
