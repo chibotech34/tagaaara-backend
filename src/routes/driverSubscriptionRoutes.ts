@@ -201,20 +201,24 @@ function resolvePaystackFailure(
         .toUpperCase()
         .replace(/\s+/g, '_');
 
+    // Broadened to match the passenger subscription flow so any Paystack
+    // insufficient-funds wording (e.g. "Insufficient amount",
+    // "Balance is low", "Not sufficient") resolves to the clean message.
     const insufficientFunds =
         combined.includes('LOW_BALANCE_OR_PAYEE_LIMIT_REACHED_OR_NOT_ALLOWED') ||
-        combined.includes('INSUFFICIENT_FUNDS') ||
-        combined.includes('INSUFFICIENT_BALANCE') ||
+        combined.includes('INSUFFICIENT') ||
         combined.includes('LOW_BALANCE') ||
+        combined.includes('BALANCE_IS_LOW') ||
+        combined.includes('NO_FUND') ||
         combined.includes('NOT_ENOUGH') ||
-        combined.includes('NO_FUNDS') ||
-        combined.includes('NOT_ENOUGH_FUNDS') ||
+        combined.includes('NOT_SUFFICIENT') ||
+        combined.includes('CANNOT_PERFORM_THIS_TRANSACTION') ||
         combined.includes('DECLINED');
 
     if (insufficientFunds) {
         return {
             code: 'INSUFFICIENT_FUNDS',
-            // CLEAN MESSAGE HERE (Removed Paystack jargon)
+            // Same clean message as the passenger subscription flow
             message: 'Insufficient amount in your wallet. Please top up and try again.',
             insufficientFunds: true,
         };
