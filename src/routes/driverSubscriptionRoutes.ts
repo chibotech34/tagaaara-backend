@@ -17,6 +17,7 @@ import { firebaseAuth } from '../config/firebase';
 
 const PAYSTACK_SECRET = process.env.PAYSTACK_SECRET_KEY || '';
 const PAYSTACK_BASE = 'https://api.paystack.co';
+const PAYSTACK_TIMEOUT_MS = 20000;
 
 const router = Router();
 
@@ -108,9 +109,9 @@ const firstParam = (
         : value;
 };
 
-// ------------------------------------------------
-// Normalize Mobile Money provider
-// ------------------------------------------------
+// ================================================================
+// NORMALIZE MOBILE MONEY PROVIDER
+// ================================================================
 
 function toPaystackProvider(
     code: string,
@@ -139,78 +140,75 @@ function toPaystackProvider(
     return null;
 }
 
-// ------------------------------------------------
-// Classify Mobile Money errors
-// ------------------------------------------------
+// ================================================================
+// MOBILE MONEY ERROR CLASSIFICATION
+// ================================================================
+
+interface MomoError {
+    code: string;
+    message: string;
+}
 
 function classifyInitialMomoError(
     ...messages: unknown[]
-): {
-    code: string;
-    message: string;
-} | null {
+): MomoError | null {
     const raw = messages
         .filter(Boolean)
         .map(value => String(value))
         .join(' ')
-        .toLowerCase();
+        .toLowerCase()
+        .replace(/[\s-]+/g, '_');
 
-    // Ambiguous provider error:
-    // Could mean low balance, payee limit or authorization restriction.
+    // IMPORTANT:
+    // Check ambiguous provider messages FIRST.
+    // For example:
+    // LOW_BALANCE_OR_PAYEE_LIMIT_REACHED_OR_NOT_ALLOWED
+    // does not prove that the wallet has insufficient funds.
+
     if (
         raw.includes(
             'low_balance_or_payee_limit_reached_or_not_allowed',
         ) ||
-        raw.includes('low_balance')
+        raw.includes('payee_limit_reached') ||
+        raw.includes('payer_limit_reached') ||
+        raw.includes('limit_exceeded') ||
+        raw.includes('limit_reached') ||
+        raw.includes('not_allowed')
     ) {
         return {
             code: 'MOMO_BALANCE_OR_LIMIT',
             message:
-                'Your Mobile Money payment was declined. ' +
-                'Your wallet may have insufficient funds, ' +
-                'reached its transaction limit, or have an authorization restriction. ' +
-                'Please check your balance and wallet limits.',
+                'Your Mobile Money payment could not be approved. ' +
+                'Your wallet may have insufficient funds, reached a transaction limit, ' +
+                'or have a payment restriction. Please check your wallet balance and limits, ' +
+                'then try again.',
         };
     }
 
-    // Explicit insufficient balance.
+    // Explicit insufficient-balance messages.
     if (
-        raw.includes('insufficient funds') ||
-        raw.includes('insufficient balance') ||
-        raw.includes('not enough money') ||
-        raw.includes('balance is insufficient')
+        raw.includes('insufficient_funds') ||
+        raw.includes('insufficient_balance') ||
+        raw.includes('insufficient_amount') ||
+        raw.includes('not_enough_money') ||
+        raw.includes('low_balance') ||
+        raw.includes('balance_is_insufficient') ||
+        raw.includes('insufficient_amount_in_wallet')
     ) {
         return {
             code: 'INSUFFICIENT_FUNDS',
             message:
-                'Insufficient Mobile Money balance. ' +
-                'Please fund your wallet and try again.',
-        };
-    }
-
-    // Wallet or transaction limit.
-    if (
-        raw.includes('payee_limit_reached') ||
-        raw.includes('payer_limit_reached') ||
-        raw.includes('limit exceeded') ||
-        raw.includes('limit reached') ||
-        raw.includes('not allowed')
-    ) {
-        return {
-            code: 'MOMO_LIMIT_REACHED',
-            message:
-                'Your Mobile Money wallet cannot authorize this amount ' +
-                'because of a transaction limit or restriction. ' +
-                'Please contact your Mobile Money provider.',
+                'Insufficient balance: insufficient amount in your wallet. ' +
+                'Please top up and try again later.',
         };
     }
 
     return null;
 }
 
-// ------------------------------------------------
-// Paystack HTTP request
-// ------------------------------------------------
+// ================================================================
+// PAYSTACK REQUEST
+// ================================================================
 
 async function paystackRequest(
     path: string,
@@ -222,7 +220,9 @@ async function paystackRequest(
     data: any;
 }> {
     if (!PAYSTACK_SECRET) {
-        throw new Error('PAYSTACK_SECRET_KEY is not configured.');
+        throw new Error(
+            'PAYSTACK_SECRET_KEY is not configured.',
+        );
     }
 
     const response = await fetch(
@@ -234,7 +234,7 @@ async function paystackRequest(
                 'Content-Type': 'application/json',
             },
             body: body ? JSON.stringify(body) : undefined,
-            signal: AbortSignal.timeout(20000),
+            signal: AbortSignal.timeout(PAYSTACK_TIMEOUT_MS),
         },
     );
 
@@ -243,7 +243,7 @@ async function paystackRequest(
     try {
         data = await response.json();
     } catch {
-        // Ignore invalid JSON response.
+        // Ignore invalid JSON.
     }
 
     return {
@@ -253,9 +253,9 @@ async function paystackRequest(
     };
 }
 
-// ------------------------------------------------
-// Load current driver subscription
-// ------------------------------------------------
+// ================================================================
+// LOAD CURRENT DRIVER SUBSCRIPTION
+// ================================================================
 
 async function loadSubscription(
     driverId: number,
@@ -314,6 +314,152 @@ async function loadSubscription(
         type: row.plan_type,
         trial_used: !!row.trial_used,
     };
+}
+
+// ================================================================
+// FINALIZE SUCCESSFUL PAYMENT
+// ================================================================
+
+async function finalizeSuccessfulCharge(
+    reference: string,
+    driverId: number,
+    res: Response,
+    knownPlanId?: number,
+): Promise<Response> {
+    const client = await pool.connect();
+
+    try {
+        await client.query('BEGIN');
+
+        const pay = await client.query(
+            `SELECT
+                id,
+                plan_id,
+                status
+             FROM public.driver_subscription_payments
+             WHERE reference = $1
+               AND driver_id = $2
+             FOR UPDATE`,
+            [reference, driverId],
+        );
+
+        if (pay.rows.length === 0) {
+            await client.query('ROLLBACK');
+
+            return res.status(404).json({
+                success: false,
+                status: 'failed',
+                code: 'PAYMENT_NOT_FOUND',
+                message: 'Payment record not found.',
+            });
+        }
+
+        const row = pay.rows[0];
+
+        // Prevent duplicate subscription activation.
+        if (row.status === 'success') {
+            await client.query('COMMIT');
+
+            const subscription = await loadSubscription(driverId);
+
+            return res.status(200).json({
+                success: true,
+                status: 'success',
+                alreadyApplied: true,
+                payment_confirmed: true,
+                subscription,
+                message: 'Payment has already been completed.',
+            });
+        }
+
+        const planId = knownPlanId ?? row.plan_id;
+
+        const plan = await client.query(
+            `SELECT duration_days
+             FROM public.subscription_plans
+             WHERE id = $1`,
+            [planId],
+        );
+
+        if (plan.rows.length === 0) {
+            await client.query('ROLLBACK');
+
+            return res.status(404).json({
+                success: false,
+                status: 'failed',
+                code: 'PLAN_NOT_FOUND',
+                message: 'Subscription plan not found.',
+            });
+        }
+
+        const days =
+            Number(plan.rows[0].duration_days) || 30;
+
+        // Activate subscription.
+        await client.query(
+            `INSERT INTO public.driver_subscriptions
+                (
+                    driver_id,
+                    plan_id,
+                    status,
+                    starts_at,
+                    expires_at
+                )
+             VALUES (
+                $1,
+                $2,
+                'active',
+                NOW(),
+                NOW() + ($3 || ' days')::interval
+             )`,
+            [
+                driverId,
+                planId,
+                String(days),
+            ],
+        );
+
+        // Mark payment successful.
+        await client.query(
+            `UPDATE public.driver_subscription_payments
+             SET status = 'success',
+                 paid_at = NOW(),
+                 updated_at = NOW()
+             WHERE id = $1`,
+            [row.id],
+        );
+
+        await client.query('COMMIT');
+
+        const subscription = await loadSubscription(driverId);
+
+        return res.status(200).json({
+            success: true,
+            status: 'success',
+            alreadyApplied: false,
+            payment_confirmed: true,
+            subscription,
+            message: 'Payment successful. Subscription activated.',
+        });
+    } catch (err: any) {
+        await client.query('ROLLBACK');
+
+        console.error(
+            'finalizeSuccessfulCharge:',
+            err?.message ?? err,
+        );
+
+        return res.status(503).json({
+            success: false,
+            status: 'pending',
+            payment_confirmed: false,
+            code: 'PAYMENT_CREDIT_PENDING',
+            message:
+                'Payment confirmed. Activating subscription. Please check again shortly.',
+        });
+    } finally {
+        client.release();
+    }
 }
 
 // ================================================================
@@ -521,10 +667,12 @@ router.post(
 // ================================================================
 // POST /api/drivers/subscription/initialize
 //
-// IMPORTANT:
-// This checks Paystack's initial charge response BEFORE Flutter
-// receives needs_otp = true.
-// It cannot directly read the customer's MoMo wallet balance.
+// Checks Paystack's initial response BEFORE Flutter receives
+// the OTP instruction.
+//
+// IMPORTANT: Paystack does not expose the customer's actual
+// Mobile Money wallet balance through a separate balance API.
+// This checks the provider's charge response instead.
 // ================================================================
 
 router.post(
@@ -569,7 +717,7 @@ router.post(
                 });
             }
 
-            // Find active plan.
+            // Get active plan.
             const plan = await pool.query(
                 `SELECT id, price, currency
                  FROM public.subscription_plans
@@ -654,15 +802,16 @@ router.post(
                 {
                     driverId: req.driverId,
                     provider: psProvider,
+                    amount: p.price,
                     status,
                     reference,
                     httpStatus: charge.status,
-                    message: providerMessages.filter(Boolean),
+                    providerMessages: providerMessages.filter(Boolean),
                 },
             );
 
             // ------------------------------------------------
-            // CHECK PROVIDER REJECTION BEFORE OTP
+            // CHECK MOBILE MONEY ERROR BEFORE OTP
             // ------------------------------------------------
 
             const initialError =
@@ -676,7 +825,7 @@ router.post(
                 status === 'failed';
 
             if (providerRejected) {
-                // Save failed attempt if Paystack supplied a reference.
+                // Save failed attempt if reference exists.
                 if (reference) {
                     await pool.query(
                         `INSERT INTO public.driver_subscription_payments
@@ -737,6 +886,7 @@ router.post(
                     success: false,
                     status: 'failed',
                     payment_initialized: false,
+                    payment_confirmed: false,
                     code: 'PAYMENT_REFERENCE_MISSING',
                     message:
                         'Payment provider did not return a reference.',
@@ -786,7 +936,7 @@ router.post(
             const needsAction =
                 status === 'pay_offline';
 
-            // If Paystack already confirms success, finalize.
+            // If Paystack confirms payment immediately.
             if (
                 status === 'success' ||
                 status === 'successful' ||
@@ -824,6 +974,7 @@ router.post(
                 success: false,
                 status: 'failed',
                 payment_initialized: false,
+                payment_confirmed: false,
                 message: 'Could not start the payment.',
                 code: 'PAYMENT_INITIALIZATION_ERROR',
             });
@@ -854,14 +1005,17 @@ router.post(
                 });
             }
 
-            // Confirm that payment belongs to this driver.
+            // Confirm payment belongs to this driver.
             const payment = await pool.query(
                 `SELECT id, plan_id, status
                  FROM public.driver_subscription_payments
                  WHERE reference = $1
                    AND driver_id = $2
                  LIMIT 1`,
-                [reference, req.driverId!],
+                [
+                    reference,
+                    req.driverId!,
+                ],
             );
 
             if (payment.rows.length === 0) {
@@ -882,6 +1036,7 @@ router.post(
                     success: true,
                     status: 'success',
                     alreadyApplied: true,
+                    payment_confirmed: true,
                     subscription,
                     message: 'Payment has already been completed.',
                 });
@@ -912,22 +1067,24 @@ router.post(
                 .filter(Boolean)
                 .join(' ');
 
-            console.log('Driver subscription OTP response:', {
-                reference,
-                httpStatus: otpRes.status,
-                status,
-                message: providerMessage,
-            });
+            console.log(
+                'Driver subscription OTP response:',
+                {
+                    reference,
+                    httpStatus: otpRes.status,
+                    status,
+                    message: providerMessage,
+                },
+            );
 
-            // Check payment errors returned during OTP processing.
+            // Check provider-reported balance or limit errors.
             const paymentError =
                 classifyInitialMomoError(providerMessage);
 
             if (paymentError) {
                 const isBalanceOrLimit =
                     paymentError.code === 'INSUFFICIENT_FUNDS' ||
-                    paymentError.code === 'MOMO_BALANCE_OR_LIMIT' ||
-                    paymentError.code === 'MOMO_LIMIT_REACHED';
+                    paymentError.code === 'MOMO_BALANCE_OR_LIMIT';
 
                 if (isBalanceOrLimit) {
                     await pool.query(
@@ -1096,6 +1253,7 @@ router.get(
                     success: true,
                     status: 'success',
                     alreadyApplied: true,
+                    payment_confirmed: true,
                     subscription,
                 });
             }
@@ -1246,157 +1404,12 @@ router.get(
             return res.status(500).json({
                 success: false,
                 status: 'pending',
+                payment_confirmed: false,
                 message: 'Could not verify payment.',
             });
         }
     },
 );
-
-// ================================================================
-// FINALIZE SUCCESSFUL PAYMENT
-// ================================================================
-
-async function finalizeSuccessfulCharge(
-    reference: string,
-    driverId: number,
-    res: Response,
-    knownPlanId?: number,
-): Promise<Response> {
-    const client = await pool.connect();
-
-    try {
-        await client.query('BEGIN');
-
-        const pay = await client.query(
-            `SELECT
-                id,
-                plan_id,
-                status
-             FROM public.driver_subscription_payments
-             WHERE reference = $1
-               AND driver_id = $2
-             FOR UPDATE`,
-            [
-                reference,
-                driverId,
-            ],
-        );
-
-        if (pay.rows.length === 0) {
-            await client.query('ROLLBACK');
-
-            return res.status(404).json({
-                success: false,
-                status: 'failed',
-                message: 'Payment record not found.',
-            });
-        }
-
-        const row = pay.rows[0];
-
-        // Prevent duplicate subscription activation.
-        if (row.status === 'success') {
-            await client.query('COMMIT');
-
-            const subscription = await loadSubscription(
-                driverId,
-            );
-
-            return res.status(200).json({
-                success: true,
-                status: 'success',
-                alreadyApplied: true,
-                subscription,
-            });
-        }
-
-        const planId = knownPlanId ?? row.plan_id;
-
-        const plan = await client.query(
-            `SELECT duration_days
-             FROM public.subscription_plans
-             WHERE id = $1`,
-            [planId],
-        );
-
-        if (plan.rows.length === 0) {
-            await client.query('ROLLBACK');
-
-            return res.status(404).json({
-                success: false,
-                status: 'failed',
-                message: 'Subscription plan not found.',
-            });
-        }
-
-        const days =
-            Number(plan.rows[0].duration_days) || 30;
-
-        // Activate subscription.
-        await client.query(
-            `INSERT INTO public.driver_subscriptions
-                (
-                    driver_id,
-                    plan_id,
-                    status,
-                    starts_at,
-                    expires_at
-                )
-             VALUES (
-                $1,
-                $2,
-                'active',
-                NOW(),
-                NOW() + ($3 || ' days')::interval
-             )`,
-            [
-                driverId,
-                planId,
-                String(days),
-            ],
-        );
-
-        // Mark payment successful.
-        await client.query(
-            `UPDATE public.driver_subscription_payments
-             SET status = 'success',
-                 paid_at = NOW(),
-                 updated_at = NOW()
-             WHERE id = $1`,
-            [row.id],
-        );
-
-        await client.query('COMMIT');
-
-        const subscription = await loadSubscription(
-            driverId,
-        );
-
-        return res.status(200).json({
-            success: true,
-            status: 'success',
-            alreadyApplied: false,
-            subscription,
-        });
-    } catch (err: any) {
-        await client.query('ROLLBACK');
-
-        console.error(
-            'finalizeSuccessfulCharge:',
-            err?.message ?? err,
-        );
-
-        return res.status(503).json({
-            success: false,
-            status: 'pending',
-            code: 'PAYMENT_CREDIT_PENDING',
-            message:
-                'Payment confirmed. Activating subscription. Please check again shortly.',
-        });
-    } finally {
-        client.release();
-    }
-}
 
 // ================================================================
 // GET /api/drivers/subscription/payments
