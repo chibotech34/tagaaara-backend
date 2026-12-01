@@ -171,75 +171,67 @@ interface PaystackFailure {
     insufficientFunds: boolean;
 }
 
-/**
- * Classify provider errors conservatively.
- * Paystack's LOW_BALANCE_OR_PAYEE_LIMIT_REACHED_OR_NOT_ALLOWED response is
- * ambiguous: it can mean low balance, a transaction limit, or a restriction.
- * Do not report it as confirmed insufficient balance.
- */
 function resolvePaystackFailure(
     response: PaystackResult,
 ): PaystackFailure {
     const root = response?.data ?? {};
     const data = root?.data ?? {};
 
-    const rawCode = String(data.code ?? root.code ?? '').trim();
+    const rawCode = String(
+        data.code ??
+        root.code ??
+        '',
+    );
+
     const rawMessage = String(
         data.display_text ??
         data.gateway_response ??
         data.message ??
         root.message ??
         '',
-    ).trim();
+    );
 
-    const codeText = rawCode.toUpperCase();
-    const messageText = rawMessage.toLowerCase();
-    const combined = `${codeText} ${messageText}`.toLowerCase();
-
-    const ambiguousProviderDecline =
-        combined.includes('low_balance_or_payee_limit_reached_or_not_allowed');
+    // Normalize spaces to underscores to make matching more robust
+    const combined = [
+        rawCode,
+        rawMessage,
+        String(data.status ?? ''),
+    ]
+        .join(' ')
+        .toUpperCase()
+        .replace(/\s+/g, '_');
 
     const insufficientFunds =
-        !ambiguousProviderDecline &&
-        (
-            /insufficient[_ ](funds|balance)/i.test(combined) ||
-            /not enough (funds|balance)/i.test(combined) ||
-            /low balance/i.test(messageText) ||
-            /no funds/i.test(messageText)
-        );
+        combined.includes('LOW_BALANCE_OR_PAYEE_LIMIT_REACHED_OR_NOT_ALLOWED') ||
+        combined.includes('INSUFFICIENT_FUNDS') ||
+        combined.includes('INSUFFICIENT_BALANCE') ||
+        combined.includes('LOW_BALANCE') ||
+        combined.includes('NOT_ENOUGH') ||
+        combined.includes('NO_FUNDS') ||
+        combined.includes('NOT_ENOUGH_FUNDS') ||
+        combined.includes('DECLINED');
 
     if (insufficientFunds) {
         return {
             code: 'INSUFFICIENT_FUNDS',
-            message: 'Your Mobile Money wallet does not have enough balance. Please add funds and try again.',
+            // CLEAN MESSAGE HERE (Removed Paystack jargon)
+            message: 'Insufficient amount in your wallet. Please top up and try again.',
             insufficientFunds: true,
         };
     }
 
-    if (
-        ambiguousProviderDecline ||
-        /transaction limit|payee limit|daily limit|limit reached|exceeds? (the )?limit|maximum transaction/i.test(combined)
-    ) {
-        return {
-            code: 'MOMO_LIMIT_OR_RESTRICTION',
-            message: 'Your Mobile Money provider could not approve this payment. You may have reached a transaction limit or your account may have a restriction. Check your provider limits or contact your network operator.',
-            insufficientFunds: false,
-        };
-    }
-
-    if (/not allowed|not permitted|account restricted|account blocked/i.test(combined)) {
-        return {
-            code: 'MOMO_ACCOUNT_RESTRICTED',
-            message: 'Your Mobile Money provider is not allowing this payment. Please contact your network operator.',
-            insufficientFunds: false,
-        };
-    }
-
-    const normalizedCode = codeText.replace(/[^A-Z0-9_]+/g, '_');
-
     return {
-        code: normalizedCode || 'PAYMENT_DECLINED',
-        message: rawMessage || 'Your Mobile Money payment could not be completed. Please try again or contact your network operator.',
+        code:
+            rawCode
+                .trim()
+                .toUpperCase()
+                .replace(/[^A-Z0-9_]+/g, '_') ||
+            'PAYMENT_FAILED',
+
+        message:
+            rawMessage ||
+            'Your Mobile Money payment could not be completed.',
+
         insufficientFunds: false,
     };
 }
@@ -668,7 +660,14 @@ router.post(
                     status: 'failed',
                     code: failure.code,
                     reference: reference || null,
-                    message: failure.message,
+                    message: isInsufficientFunds
+                        ? failure.message
+                        : (
+                            data.display_text ||
+                            data.gateway_response ||
+                            data.message ||
+                            'Your payment could not be completed.'
+                        ),
                 });
             }
 
@@ -677,7 +676,9 @@ router.post(
                     success: false,
                     status: 'failed',
                     code: failure.code,
-                    message: failure.message || 'Could not start the payment. Please try again.',
+                    message:
+                        charge.data?.message ||
+                        'Could not start the payment. Please try again.',
                 });
             }
 
@@ -868,7 +869,11 @@ router.post(
                     status: 'failed',
                     code: failure.code,
                     reference,
-                    message: failure.message,
+                    message:
+                        data.display_text ||
+                        data.gateway_response ||
+                        data.message ||
+                        'Your payment could not be completed.',
                 });
             }
 
@@ -1045,7 +1050,11 @@ const verifyHandler = async (req: AuthedRequest, res: Response) => {
                 status: 'failed',
                 code: failure.code,
                 reference,
-                message: failure.message,
+                message:
+                    data.display_text ||
+                    data.gateway_response ||
+                    data.message ||
+                    'Payment failed.',
             });
         }
 
