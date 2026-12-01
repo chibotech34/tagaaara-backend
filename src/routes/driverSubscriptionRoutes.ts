@@ -126,6 +126,127 @@ async function paystackRequest(
     return { ok: res.ok, status: res.status, data };
 }
 
+/* -------------------------------------------------------------------
+ * Paystack failure classification
+ * -------------------------------------------------------------------
+ * Ported verbatim from passengerSubscriptionRoutes.ts so that the
+ * driver and passenger apps surface the exact same `INSUFFICIENT_FUNDS`
+ * code and the same user-facing message when the Mobile Money wallet
+ * is empty or the payee limit is hit.
+ * ---------------------------------------------------------------- */
+
+function getPaystackInnerData(json: any): Record<string, any> {
+    if (json && typeof json === 'object' && json.data && typeof json.data === 'object') {
+        return json.data as Record<string, any>;
+    }
+    return {};
+}
+
+function getPaystackMessage(json: any, fallback: string): string {
+    const inner = getPaystackInnerData(json);
+    const candidates = [
+        inner.display_text,
+        inner.gateway_response,
+        inner.message,
+        json?.message,
+    ];
+
+    for (const candidate of candidates) {
+        if (typeof candidate === 'string' && candidate.trim().length > 0) {
+            return candidate.trim().slice(0, 500);
+        }
+    }
+    return fallback;
+}
+
+function detectPaymentFailureCode(message: string): string | null {
+    const lower = String(message ?? '').toLowerCase();
+
+    if (
+        lower.includes('low_balance_or_payee_limit_reached_or_not_allowed') ||
+        lower.includes('insufficient_funds') ||
+        lower.includes('insufficient') ||
+        lower.includes('no fund') ||
+        lower.includes('not enough') ||
+        lower.includes('low balance') ||
+        lower.includes('balance is low') ||
+        lower.includes('not sufficient') ||
+        lower.includes('cannot perform this transaction') ||
+        lower.includes('declined due to insufficient')
+    ) {
+        return 'INSUFFICIENT_FUNDS';
+    }
+
+    if (
+        lower.includes('wrong pin') ||
+        lower.includes('invalid pin') ||
+        lower.includes('incorrect pin')
+    ) {
+        return 'WRONG_PIN';
+    }
+    if (lower.includes('declined')) return 'DECLINED';
+    if (lower.includes('timeout') || lower.includes('timed out')) return 'TIMEOUT';
+    if (lower.includes('cancel')) return 'CANCELLED';
+
+    return null;
+}
+
+function resolvePaystackFailureCode(
+    json: any,
+    message: string,
+): string | null {
+    const inner = getPaystackInnerData(json);
+    const rawCode = String(inner.code ?? '').trim().toLowerCase();
+
+    if (
+        rawCode === 'low_balance_or_payee_limit_reached_or_not_allowed' ||
+        rawCode === 'insufficient_funds'
+    ) {
+        return 'INSUFFICIENT_FUNDS';
+    }
+
+    return detectPaymentFailureCode(`${rawCode} ${message}`);
+}
+
+function friendlyInsufficientFundsMessage(json: any, fallback: string): string {
+    const inner = getPaystackInnerData(json);
+    const rawCode = String(inner.code ?? '').toLowerCase();
+    const rawMessage = String(fallback ?? '').toLowerCase();
+
+    if (
+        rawCode.includes('low_balance_or_payee_limit_reached_or_not_allowed') ||
+        rawMessage.includes('low_balance_or_payee_limit_reached_or_not_allowed') ||
+        rawMessage.includes('insufficient_funds') ||
+        rawMessage.includes('insufficient') ||
+        rawMessage.includes('no fund') ||
+        rawMessage.includes('not enough') ||
+        rawMessage.includes('balance is low') ||
+        rawMessage.includes('not sufficient')
+    ) {
+        return 'Insufficient amount in your wallet. Please top up and try again.';
+    }
+
+    return fallback;
+}
+
+function paymentFailureResponse(
+    json: any,
+    fallback: string,
+): { code: string; message: string } {
+    const message = getPaystackMessage(json, fallback);
+    const code = resolvePaystackFailureCode(json, message);
+
+    return {
+        code: code ?? 'CHARGE_FAILED',
+        message:
+            code === 'INSUFFICIENT_FUNDS'
+                ? friendlyInsufficientFundsMessage(json, message)
+                : message,
+    };
+}
+
+/* ------------------------------------------------------------------- */
+
 /** Load a driver subscription with its plan & driver info joined in. */
 async function loadSubscription(driverId: number): Promise<any | null> {
     const result = await pool.query(
@@ -400,17 +521,40 @@ router.post(
                 },
             });
 
-            const data = charge.data?.data ?? {};
+            const data = getPaystackInnerData(charge.data);
             const reference: string = data.reference || '';
-            const status: string = (data.status || '').toLowerCase();
+            const status: string = String(data.status || '').toLowerCase();
+
+            // ⭐ NEW: Paystack can return a terminal failure (e.g. insufficient
+            // funds) on the very first /charge call. Surface it immediately
+            // with the same code + friendly message the passenger app uses,
+            // so the driver client doesn't have to poll /verify for 90 s.
+            if (
+                !charge.ok &&
+                (status === 'failed' || status === 'reversed')
+            ) {
+                const { code, message } = paymentFailureResponse(
+                    charge.data,
+                    'Payment failed. Please try again.',
+                );
+                return res.status(200).json({
+                    success: false,
+                    status: 'failed',
+                    code,
+                    message,
+                });
+            }
 
             if (!charge.ok && !reference) {
+                const { code, message } = paymentFailureResponse(
+                    charge.data,
+                    'Could not start the payment. Please try again.',
+                );
                 return res.status(502).json({
                     success: false,
                     status: 'failed',
-                    message:
-                        charge.data?.message ||
-                        'Could not start the payment. Please try again.',
+                    code,
+                    message,
                 });
             }
 
@@ -486,11 +630,14 @@ router.post(
                 otp,
             });
 
-            const data = otpRes.data?.data ?? {};
-            const status: string = (data.status || '').toLowerCase();
+            const data = getPaystackInnerData(otpRes.data);
+            const status: string = String(data.status || '').toLowerCase();
 
             // Wrong OTP → still needs a fresh code
-            if (!otpRes.ok && (status === 'send_otp' || otpRes.status === 400)) {
+            if (
+                !otpRes.ok &&
+                (status === 'send_otp' || otpRes.status === 400)
+            ) {
                 return res.status(400).json({
                     success: false,
                     status: 'send_otp',
@@ -504,7 +651,29 @@ router.post(
                 status === 'successful' ||
                 status === 'completed'
             ) {
-                return await finalizeSuccessfulCharge(reference, req.driverId!, res);
+                return await finalizeSuccessfulCharge(
+                    reference,
+                    req.driverId!,
+                    res,
+                );
+            }
+
+            // ⭐ NEW: OTP was valid but the provider ultimately declined the
+            // charge (insufficient funds, wrong PIN, timeout, …). Return the
+            // same INSUFFICIENT_FUNDS code + friendly message as the
+            // passenger app so the driver dialog matches.
+            if (status === 'failed' || status === 'reversed') {
+                const { code, message } = paymentFailureResponse(
+                    otpRes.data,
+                    'Payment failed. Please try again.',
+                );
+                return res.status(200).json({
+                    success: false,
+                    status,
+                    code,
+                    needs_otp: false,
+                    message,
+                });
             }
 
             return res.status(200).json({
@@ -573,8 +742,8 @@ router.get(
                 `/charge/${encodeURIComponent(reference)}`,
                 'GET',
             );
-            const data = check.data?.data ?? {};
-            const status: string = (data.status || '').toLowerCase();
+            const data = getPaystackInnerData(check.data);
+            const status: string = String(data.status || '').toLowerCase();
 
             if (
                 status === 'success' ||
@@ -605,10 +774,21 @@ router.get(
             WHERE reference = $1`,
                     [reference, status],
                 );
+
+                // ⭐ NEW: classify the failure so the driver client shows
+                // the same "Insufficient Balance" alert the passenger app
+                // shows, with the same code (`INSUFFICIENT_FUNDS`) and the
+                // same friendly copy.
+                const { code, message } = paymentFailureResponse(
+                    check.data,
+                    'Payment failed.',
+                );
+
                 return res.status(200).json({
                     success: false,
                     status,
-                    message: check.data?.message || 'Payment failed.',
+                    code,
+                    message,
                 });
             }
 
