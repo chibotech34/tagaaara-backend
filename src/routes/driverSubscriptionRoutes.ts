@@ -133,6 +133,10 @@ async function paystackRequest(
  * driver and passenger apps surface the exact same `INSUFFICIENT_FUNDS`
  * code and the same user-facing message when the Mobile Money wallet
  * is empty or the payee limit is hit.
+ *
+ * `FRAUD_BLOCKED` covers Paystack's documented "Unable to process
+ * transaction" response (fraud-system denial), which is NOT a wallet
+ * issue and must not be routed to the "top up and retry" dialog.
  * ---------------------------------------------------------------- */
 
 function getPaystackInnerData(json: any): Record<string, any> {
@@ -175,6 +179,14 @@ function detectPaymentFailureCode(message: string): string | null {
         lower.includes('declined due to insufficient')
     ) {
         return 'INSUFFICIENT_FUNDS';
+    }
+
+    // ⭐ NEW: Paystack's fraud-system denial. Documented separately by
+    // Paystack ("Unable to process transaction") and must not be
+    // bucketed into INSUFFICIENT_FUNDS — the customer's wallet balance
+    // is irrelevant to resolving it.
+    if (lower.includes('unable to process transaction')) {
+        return 'FRAUD_BLOCKED';
     }
 
     if (
@@ -229,12 +241,35 @@ function friendlyInsufficientFundsMessage(json: any, fallback: string): string {
     return fallback;
 }
 
+/**
+ * MTN-aware copy for the `FRAUD_BLOCKED` case. Paystack's own docs call
+ * "Unable to process transaction" a fraud-system denial, but in practice
+ * on MTN Ghana this response is also produced when the telco has a
+ * transient outage or the number/network pairing is wrong. The message
+ * is intentionally broad so the driver knows the three things worth
+ * checking before escalating.
+ */
+function fraudBlockedMessage(): string {
+    return (
+        'Your payment could not be processed by the Mobile Money provider. ' +
+        'This can be caused by a temporary network issue, a security block ' +
+        'on the transaction, or a mismatch between the phone number and the ' +
+        'selected network.\n\n' +
+        'Please confirm the number belongs to MTN, try again in a few ' +
+        'minutes, and contact support if the problem continues.'
+    );
+}
+
 function paymentFailureResponse(
     json: any,
     fallback: string,
 ): { code: string; message: string } {
     const message = getPaystackMessage(json, fallback);
     const code = resolvePaystackFailureCode(json, message);
+
+    if (code === 'FRAUD_BLOCKED') {
+        return { code, message: fraudBlockedMessage() };
+    }
 
     return {
         code: code ?? 'CHARGE_FAILED',
@@ -525,10 +560,11 @@ router.post(
             const reference: string = data.reference || '';
             const status: string = String(data.status || '').toLowerCase();
 
-            // ⭐ NEW: Paystack can return a terminal failure (e.g. insufficient
-            // funds) on the very first /charge call. Surface it immediately
-            // with the same code + friendly message the passenger app uses,
-            // so the driver client doesn't have to poll /verify for 90 s.
+            // Paystack can return a terminal failure (insufficient funds,
+            // fraud block, wrong number, …) on the very first /charge call.
+            // Surface it immediately with the same code + friendly message
+            // the passenger app uses, so the driver client doesn't have to
+            // poll /verify for 90 s.
             if (
                 !charge.ok &&
                 (status === 'failed' || status === 'reversed')
@@ -658,10 +694,10 @@ router.post(
                 );
             }
 
-            // ⭐ NEW: OTP was valid but the provider ultimately declined the
-            // charge (insufficient funds, wrong PIN, timeout, …). Return the
-            // same INSUFFICIENT_FUNDS code + friendly message as the
-            // passenger app so the driver dialog matches.
+            // OTP was valid but the provider ultimately declined the charge
+            // (insufficient funds, fraud block, wrong PIN, timeout, …). Return
+            // the same code + friendly message as the passenger app so the
+            // driver dialog matches.
             if (status === 'failed' || status === 'reversed') {
                 const { code, message } = paymentFailureResponse(
                     otpRes.data,
@@ -775,10 +811,10 @@ router.get(
                     [reference, status],
                 );
 
-                // ⭐ NEW: classify the failure so the driver client shows
-                // the same "Insufficient Balance" alert the passenger app
-                // shows, with the same code (`INSUFFICIENT_FUNDS`) and the
-                // same friendly copy.
+                // Classify the failure so the driver client shows the same
+                // alert the passenger app shows: INSUFFICIENT_FUNDS →
+                // "Insufficient Balance" dialog; FRAUD_BLOCKED → "Payment
+                // Blocked" dialog with the MTN-aware explanation.
                 const { code, message } = paymentFailureResponse(
                     check.data,
                     'Payment failed.',
