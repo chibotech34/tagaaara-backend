@@ -171,69 +171,75 @@ interface PaystackFailure {
     insufficientFunds: boolean;
 }
 
+/**
+ * Classify provider errors conservatively.
+ * Paystack's LOW_BALANCE_OR_PAYEE_LIMIT_REACHED_OR_NOT_ALLOWED response is
+ * ambiguous: it can mean low balance, a transaction limit, or a restriction.
+ * Do not report it as confirmed insufficient balance.
+ */
 function resolvePaystackFailure(
     response: PaystackResult,
 ): PaystackFailure {
     const root = response?.data ?? {};
     const data = root?.data ?? {};
 
-    const rawCode = String(data.code ?? root.code ?? '');
+    const rawCode = String(data.code ?? root.code ?? '').trim();
     const rawMessage = String(
         data.display_text ??
         data.gateway_response ??
         data.message ??
         root.message ??
         '',
-    );
+    ).trim();
 
-    // Normalize spaces to underscores to make matching more robust.
-    const combined = [
-        rawCode,
-        rawMessage,
-        String(data.status ?? ''),
-    ]
-        .join(' ')
-        .toUpperCase()
-        .replace(/\s+/g, '_');
+    const codeText = rawCode.toUpperCase();
+    const messageText = rawMessage.toLowerCase();
+    const combined = `${codeText} ${messageText}`.toLowerCase();
 
-    // Any Paystack wording that indicates the driver's wallet (or the
-    // payee limit) cannot cover the charge resolves to the same clean,
-    // user-friendly message: "Insufficient amount in your wallet.
-    // Please top up and try again."
-    //
-    // This includes Paystack's combined code
-    // `low_balance_or_payee_limit_reached_or_not_allowed`, so the driver
-    // sees a consistent top-up prompt for every insufficient-funds style
-    // decline.
+    const ambiguousProviderDecline =
+        combined.includes('low_balance_or_payee_limit_reached_or_not_allowed');
+
     const insufficientFunds =
-        combined.includes('LOW_BALANCE_OR_PAYEE_LIMIT_REACHED_OR_NOT_ALLOWED') ||
-        combined.includes('INSUFFICIENT') ||
-        combined.includes('LOW_BALANCE') ||
-        combined.includes('BALANCE_IS_LOW') ||
-        combined.includes('NO_FUND') ||
-        combined.includes('NOT_ENOUGH') ||
-        combined.includes('NOT_SUFFICIENT') ||
-        combined.includes('CANNOT_PERFORM_THIS_TRANSACTION') ||
-        combined.includes('DECLINED');
+        !ambiguousProviderDecline &&
+        (
+            /insufficient[_ ](funds|balance)/i.test(combined) ||
+            /not enough (funds|balance)/i.test(combined) ||
+            /low balance/i.test(messageText) ||
+            /no funds/i.test(messageText)
+        );
 
     if (insufficientFunds) {
         return {
             code: 'INSUFFICIENT_FUNDS',
-            message: 'Insufficient amount in your wallet. Please top up and try again.',
+            message: 'Your Mobile Money wallet does not have enough balance. Please add funds and try again.',
             insufficientFunds: true,
         };
     }
 
+    if (
+        ambiguousProviderDecline ||
+        /transaction limit|payee limit|daily limit|limit reached|exceeds? (the )?limit|maximum transaction/i.test(combined)
+    ) {
+        return {
+            code: 'MOMO_LIMIT_OR_RESTRICTION',
+            message: 'Your Mobile Money provider could not approve this payment. You may have reached a transaction limit or your account may have a restriction. Check your provider limits or contact your network operator.',
+            insufficientFunds: false,
+        };
+    }
+
+    if (/not allowed|not permitted|account restricted|account blocked/i.test(combined)) {
+        return {
+            code: 'MOMO_ACCOUNT_RESTRICTED',
+            message: 'Your Mobile Money provider is not allowing this payment. Please contact your network operator.',
+            insufficientFunds: false,
+        };
+    }
+
+    const normalizedCode = codeText.replace(/[^A-Z0-9_]+/g, '_');
+
     return {
-        code:
-            rawCode
-                .trim()
-                .toUpperCase()
-                .replace(/[^A-Z0-9_]+/g, '_') ||
-            'PAYMENT_FAILED',
-        message:
-            rawMessage ||
-            'Your Mobile Money payment could not be completed.',
+        code: normalizedCode || 'PAYMENT_DECLINED',
+        message: rawMessage || 'Your Mobile Money payment could not be completed. Please try again or contact your network operator.',
         insufficientFunds: false,
     };
 }
@@ -662,17 +668,7 @@ router.post(
                     status: 'failed',
                     code: failure.code,
                     reference: reference || null,
-                    // Use the clean message for insufficient-funds
-                    // declines (including payee-limit and combined codes).
-                    // Otherwise fall back to the raw Paystack text.
-                    message: isInsufficientFunds
-                        ? failure.message
-                        : (
-                            data.display_text ||
-                            data.gateway_response ||
-                            data.message ||
-                            'Your payment could not be completed.'
-                        ),
+                    message: failure.message,
                 });
             }
 
@@ -681,9 +677,7 @@ router.post(
                     success: false,
                     status: 'failed',
                     code: failure.code,
-                    message:
-                        charge.data?.message ||
-                        'Could not start the payment. Please try again.',
+                    message: failure.message || 'Could not start the payment. Please try again.',
                 });
             }
 
@@ -828,7 +822,7 @@ router.post(
 
             const failure = resolvePaystackFailure(otpRes);
 
-            // Insufficient balance / payee limit — show the top-up prompt.
+            // Insufficient balance or provider transaction limit.
             if (failure.insufficientFunds) {
                 await markDriverPaymentFailed(
                     reference,
@@ -984,7 +978,7 @@ const verifyHandler = async (req: AuthedRequest, res: Response) => {
 
         const failure = resolvePaystackFailure(check);
 
-        // Insufficient balance / payee limit — show the top-up prompt.
+        // Provider has explicitly rejected the payment.
         if (failure.insufficientFunds) {
             await markDriverPaymentFailed(
                 reference,
@@ -996,7 +990,7 @@ const verifyHandler = async (req: AuthedRequest, res: Response) => {
                 status: 'failed',
                 code: 'INSUFFICIENT_FUNDS',
                 reference,
-                message: failure.message,
+                message: failure.message, // Clean message applied here
             });
         }
 
