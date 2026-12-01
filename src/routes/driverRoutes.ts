@@ -18,7 +18,8 @@ import { createOtpRouter } from './otpRouterFactory';
 import { verifyOtp } from '../services/otpService';
 // ---------------------------
 
-
+// ----- Driver subscription integration -----
+import driverSubscriptionRouter from './driverSubscriptionRoutes';
 // -------------------------------------------
 
 const router = Router();
@@ -31,7 +32,13 @@ const router = Router();
 
 router.use('/otp', createOtpRouter('driver'));
 
+/*
+|--------------------------------------------------------------------------
+| Subscription endpoints (Firebase-authenticated)
+|--------------------------------------------------------------------------
+*/
 
+router.use('/subscription', driverSubscriptionRouter);
 
 /*
 |--------------------------------------------------------------------------
