@@ -177,12 +177,7 @@ function resolvePaystackFailure(
     const root = response?.data ?? {};
     const data = root?.data ?? {};
 
-    const rawCode = String(
-        data.code ??
-        root.code ??
-        '',
-    );
-
+    const rawCode = String(data.code ?? root.code ?? '');
     const rawMessage = String(
         data.display_text ??
         data.gateway_response ??
@@ -191,7 +186,7 @@ function resolvePaystackFailure(
         '',
     );
 
-    // Normalize spaces to underscores to make matching more robust
+    // Normalize spaces to underscores to make matching more robust.
     const combined = [
         rawCode,
         rawMessage,
@@ -201,9 +196,15 @@ function resolvePaystackFailure(
         .toUpperCase()
         .replace(/\s+/g, '_');
 
-    // Broadened to match the passenger subscription flow so any Paystack
-    // insufficient-funds wording (e.g. "Insufficient amount",
-    // "Balance is low", "Not sufficient") resolves to the clean message.
+    // Any Paystack wording that indicates the driver's wallet (or the
+    // payee limit) cannot cover the charge resolves to the same clean,
+    // user-friendly message: "Insufficient amount in your wallet.
+    // Please top up and try again."
+    //
+    // This includes Paystack's combined code
+    // `low_balance_or_payee_limit_reached_or_not_allowed`, so the driver
+    // sees a consistent top-up prompt for every insufficient-funds style
+    // decline.
     const insufficientFunds =
         combined.includes('LOW_BALANCE_OR_PAYEE_LIMIT_REACHED_OR_NOT_ALLOWED') ||
         combined.includes('INSUFFICIENT') ||
@@ -218,7 +219,6 @@ function resolvePaystackFailure(
     if (insufficientFunds) {
         return {
             code: 'INSUFFICIENT_FUNDS',
-            // Same clean message as the passenger subscription flow
             message: 'Insufficient amount in your wallet. Please top up and try again.',
             insufficientFunds: true,
         };
@@ -231,11 +231,9 @@ function resolvePaystackFailure(
                 .toUpperCase()
                 .replace(/[^A-Z0-9_]+/g, '_') ||
             'PAYMENT_FAILED',
-
         message:
             rawMessage ||
             'Your Mobile Money payment could not be completed.',
-
         insufficientFunds: false,
     };
 }
@@ -664,6 +662,9 @@ router.post(
                     status: 'failed',
                     code: failure.code,
                     reference: reference || null,
+                    // Use the clean message for insufficient-funds
+                    // declines (including payee-limit and combined codes).
+                    // Otherwise fall back to the raw Paystack text.
                     message: isInsufficientFunds
                         ? failure.message
                         : (
@@ -827,7 +828,7 @@ router.post(
 
             const failure = resolvePaystackFailure(otpRes);
 
-            // Insufficient balance or provider transaction limit.
+            // Insufficient balance / payee limit — show the top-up prompt.
             if (failure.insufficientFunds) {
                 await markDriverPaymentFailed(
                     reference,
@@ -873,11 +874,7 @@ router.post(
                     status: 'failed',
                     code: failure.code,
                     reference,
-                    message:
-                        data.display_text ||
-                        data.gateway_response ||
-                        data.message ||
-                        'Your payment could not be completed.',
+                    message: failure.message,
                 });
             }
 
@@ -987,7 +984,7 @@ const verifyHandler = async (req: AuthedRequest, res: Response) => {
 
         const failure = resolvePaystackFailure(check);
 
-        // Provider has explicitly rejected the payment.
+        // Insufficient balance / payee limit — show the top-up prompt.
         if (failure.insufficientFunds) {
             await markDriverPaymentFailed(
                 reference,
@@ -999,7 +996,7 @@ const verifyHandler = async (req: AuthedRequest, res: Response) => {
                 status: 'failed',
                 code: 'INSUFFICIENT_FUNDS',
                 reference,
-                message: failure.message, // Clean message applied here
+                message: failure.message,
             });
         }
 
@@ -1054,11 +1051,7 @@ const verifyHandler = async (req: AuthedRequest, res: Response) => {
                 status: 'failed',
                 code: failure.code,
                 reference,
-                message:
-                    data.display_text ||
-                    data.gateway_response ||
-                    data.message ||
-                    'Payment failed.',
+                message: failure.message,
             });
         }
 
