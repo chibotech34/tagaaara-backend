@@ -1,25 +1,42 @@
-// src/routes/driverSubscriptionRoutes.ts
 
 import { Router, Request, Response, NextFunction } from 'express';
-
 import pool from '../config/database';
 import { firebaseAuth } from '../config/firebase';
 
-// ── Paystack config ─────────────────────────────────────────────────
+const router = Router();
 
 const PAYSTACK_SECRET = process.env.PAYSTACK_SECRET_KEY || '';
 const PAYSTACK_BASE = 'https://api.paystack.co';
-
-const router = Router();
-
-// ── Request types ────────────────────────────────────────────────────
 
 interface AuthedRequest extends Request {
     driverId?: number;
     driverUid?: string;
 }
 
-// ── Authentication middleware ────────────────────────────────────────
+interface PaystackResult {
+    ok: boolean;
+    status: number;
+    data: any;
+}
+
+interface PaystackFailure {
+    code: string;
+    message: string;
+    insufficientFunds: boolean;
+}
+
+const INSUFFICIENT_FUNDS_MESSAGE =
+    'Insufficient balance in your Mobile Money wallet. Please top up and try again.';
+
+const MOMO_LIMIT_MESSAGE =
+    'Your Mobile Money transaction limit has been reached. Please contact your network provider or try again later.';
+
+const PAYMENT_FAILED_MESSAGE =
+    'Your Mobile Money payment could not be completed. Please try again.';
+
+// ================================================================
+// AUTHENTICATION
+// ================================================================
 
 const requireDriver = async (
     req: AuthedRequest,
@@ -37,7 +54,7 @@ const requireDriver = async (
         return;
     }
 
-    const token = header.substring('Bearer '.length).trim();
+    const token = header.substring(7).trim();
 
     if (!token) {
         res.status(401).json({
@@ -51,7 +68,7 @@ const requireDriver = async (
     try {
         const decoded = await firebaseAuth.verifyIdToken(token);
 
-        const driver = await pool.query(
+        const result = await pool.query(
             `SELECT id
                FROM public.drivers
               WHERE uid = $1
@@ -59,7 +76,7 @@ const requireDriver = async (
             [decoded.uid],
         );
 
-        if (driver.rows.length === 0) {
+        if (result.rows.length === 0) {
             res.status(404).json({
                 success: false,
                 message: 'Driver not found.',
@@ -69,12 +86,12 @@ const requireDriver = async (
         }
 
         req.driverUid = decoded.uid;
-        req.driverId = Number(driver.rows[0].id);
+        req.driverId = Number(result.rows[0].id);
 
         next();
     } catch (err: any) {
         console.error(
-            '❌ Firebase verify failed:',
+            '[DriverSubscription] Authentication:',
             err?.message ?? err,
         );
 
@@ -86,47 +103,41 @@ const requireDriver = async (
     }
 };
 
-// ── General helpers ──────────────────────────────────────────────────
+// ================================================================
+// HELPERS
+// ================================================================
 
 const firstParam = (
     value: string | string[] | undefined,
 ): string => {
     if (value === undefined) return '';
-    return Array.isArray(value) ? (value[0] ?? '') : value;
+    return Array.isArray(value) ? value[0] ?? '' : value;
 };
 
 function toPaystackProvider(
     code: string,
 ): 'mtn' | 'vod' | 'atl' | null {
-    const lower = String(code || '').toLowerCase().trim();
+    const value = String(code || '').toLowerCase().trim();
 
-    if (lower.includes('mtn')) return 'mtn';
+    if (value.includes('mtn')) return 'mtn';
 
     if (
-        lower.includes('vod') ||
-        lower.includes('telecel') ||
-        lower.includes('vodafone')
+        value.includes('vod') ||
+        value.includes('telecel') ||
+        value.includes('vodafone')
     ) {
         return 'vod';
     }
 
     if (
-        lower.includes('atl') ||
-        lower.includes('airtel') ||
-        lower.includes('tigo')
+        value.includes('atl') ||
+        value.includes('airtel') ||
+        value.includes('tigo')
     ) {
         return 'atl';
     }
 
     return null;
-}
-
-// ── Paystack request helper ──────────────────────────────────────────
-
-interface PaystackResult {
-    ok: boolean;
-    status: number;
-    data: any;
 }
 
 async function paystackRequest(
@@ -163,13 +174,9 @@ async function paystackRequest(
     };
 }
 
-// ── Paystack error interpretation ───────────────────────────────────
-
-interface PaystackFailure {
-    code: string;
-    message: string;
-    insufficientFunds: boolean;
-}
+// ================================================================
+// PAYSTACK ERROR DETECTION
+// ================================================================
 
 function resolvePaystackFailure(
     response: PaystackResult,
@@ -179,7 +186,7 @@ function resolvePaystackFailure(
 
     const rawCode = String(
         data.code ?? root.code ?? '',
-    ).trim();
+    );
 
     const rawMessage = String(
         data.display_text ??
@@ -187,48 +194,74 @@ function resolvePaystackFailure(
         data.message ??
         root.message ??
         '',
-    ).trim();
+    );
 
-    // Match explicit low-balance/insufficient-funds signals only. A generic
-    // DECLINED response is not enough evidence to label it insufficient funds.
-    const combined = `${rawCode} ${rawMessage}`.toLowerCase();
+    const combined = `${rawCode} ${rawMessage}`
+        .toLowerCase()
+        .replace(/[_-]+/g, ' ');
+
+    // ------------------------------------------------------------
+    // 1. MOBILE MONEY TRANSACTION LIMIT
+    // ------------------------------------------------------------
+
+    const limitReached =
+        combined.includes('payer has reached their limit') ||
+        combined.includes('payer has reached the limit') ||
+        combined.includes('payer limit reached') ||
+        combined.includes('transaction limit reached') ||
+        combined.includes('daily limit exceeded') ||
+        combined.includes('limit exceeded') ||
+        combined.includes('payee limit reached');
+
+    if (limitReached) {
+        return {
+            code: 'MOMO_LIMIT_REACHED',
+            message: MOMO_LIMIT_MESSAGE,
+            insufficientFunds: false,
+        };
+    }
+
+    // ------------------------------------------------------------
+    // 2. INSUFFICIENT MOBILE MONEY BALANCE
+    // ------------------------------------------------------------
 
     const insufficientFunds =
-        combined.includes('low_balance_or_payee_limit_reached_or_not_allowed') ||
-        combined.includes('insufficient_funds') ||
+        combined.includes('insufficient funds') ||
+        combined.includes('insufficient fund') ||
         combined.includes('insufficient balance') ||
-        combined.includes('insufficient') ||
-        combined.includes('no fund') ||
-        combined.includes('no funds') ||
-        combined.includes('not enough') ||
         combined.includes('low balance') ||
         combined.includes('balance is low') ||
-        combined.includes('not sufficient') ||
-        combined.includes('cannot perform this transaction') ||
+        combined.includes('balance too low') ||
+        combined.includes('not enough funds') ||
+        combined.includes('not enough money') ||
+        combined.includes('no funds') ||
+        combined.includes('not sufficient funds') ||
         combined.includes('declined due to insufficient');
 
     if (insufficientFunds) {
         return {
             code: 'INSUFFICIENT_FUNDS',
-            message: 'Insufficient amount in your wallet. Please top up and try again.',
+            message: INSUFFICIENT_FUNDS_MESSAGE,
             insufficientFunds: true,
         };
     }
 
+    // ------------------------------------------------------------
+    // 3. OTHER PAYMENT ERRORS
+    // ------------------------------------------------------------
+
     return {
         code:
-            rawCode
-                .toUpperCase()
-                .replace(/[^A-Z0-9_]+/g, '_') ||
+            rawCode.trim().toUpperCase().replace(/[^A-Z0-9_]+/g, '_') ||
             'PAYMENT_FAILED',
-        message:
-            rawMessage ||
-            'Your Mobile Money payment could not be completed.',
+        message: PAYMENT_FAILED_MESSAGE,
         insufficientFunds: false,
     };
 }
 
-// ── Payment database helpers ─────────────────────────────────────────
+// ================================================================
+// MARK PAYMENT FAILED
+// ================================================================
 
 async function markDriverPaymentFailed(
     reference: string,
@@ -245,7 +278,10 @@ async function markDriverPaymentFailed(
     );
 }
 
-/** Load the latest driver subscription with plan and driver information. */
+// ================================================================
+// LOAD CURRENT SUBSCRIPTION
+// ================================================================
+
 async function loadSubscription(
     driverId: number,
 ): Promise<any | null> {
@@ -266,12 +302,10 @@ async function loadSubscription(
             sp.duration_days AS plan_duration_days,
             d.trial_used
          FROM public.driver_subscriptions ds
-         JOIN public.subscription_plans sp
-           ON sp.id = ds.plan_id
-         JOIN public.drivers d
-           ON d.id = ds.driver_id
+         JOIN public.subscription_plans sp ON sp.id = ds.plan_id
+         JOIN public.drivers d ON d.id = ds.driver_id
          WHERE ds.driver_id = $1
-         ORDER BY ds.created_at DESC
+         ORDER BY ds.created_at DESC, ds.id DESC
          LIMIT 1`,
         [driverId],
     );
@@ -280,7 +314,6 @@ async function loadSubscription(
 
     const row = result.rows[0];
 
-    // Automatically expire stale active subscriptions.
     if (
         row.status === 'active' &&
         row.expires_at &&
@@ -304,20 +337,16 @@ async function loadSubscription(
     };
 }
 
-// ── GET /plans ───────────────────────────────────────────────────────
+// ================================================================
+// GET /plans
+// ================================================================
 
 router.get('/plans', async (_req: Request, res: Response) => {
     try {
         const result = await pool.query(
             `SELECT
-                id,
-                name,
-                type,
-                price,
-                currency,
-                duration_days,
-                is_active,
-                sort_order
+                id, name, type, price, currency,
+                duration_days, is_active, sort_order
              FROM public.subscription_plans
              WHERE is_active = true
              ORDER BY sort_order NULLS LAST, id ASC`,
@@ -328,7 +357,7 @@ router.get('/plans', async (_req: Request, res: Response) => {
             plans: result.rows,
         });
     } catch (err: any) {
-        console.error('❌ /plans:', err?.message ?? err);
+        console.error('[DriverSubscription] /plans:', err?.message ?? err);
 
         return res.status(500).json({
             success: false,
@@ -337,23 +366,26 @@ router.get('/plans', async (_req: Request, res: Response) => {
     }
 });
 
-// ── GET /current ─────────────────────────────────────────────────────
+// ================================================================
+// GET /current
+// ================================================================
 
 router.get(
     '/current',
     requireDriver,
     async (req: AuthedRequest, res: Response) => {
         try {
-            const subscription = await loadSubscription(
-                req.driverId!,
-            );
+            const subscription = await loadSubscription(req.driverId!);
 
             return res.status(200).json({
                 success: true,
                 subscription,
             });
         } catch (err: any) {
-            console.error('❌ /current:', err?.message ?? err);
+            console.error(
+                '[DriverSubscription] /current:',
+                err?.message ?? err,
+            );
 
             return res.status(500).json({
                 success: false,
@@ -363,7 +395,9 @@ router.get(
     },
 );
 
-// ── POST /trial ──────────────────────────────────────────────────────
+// ================================================================
+// POST /trial
+// ================================================================
 
 router.post(
     '/trial',
@@ -406,10 +440,7 @@ router.post(
                    FROM public.driver_subscriptions
                   WHERE driver_id = $1
                     AND status = 'active'
-                    AND (
-                        expires_at IS NULL
-                        OR expires_at > NOW()
-                    )
+                    AND (expires_at IS NULL OR expires_at > NOW())
                   LIMIT 1`,
                 [req.driverId!],
             );
@@ -425,7 +456,7 @@ router.post(
             }
 
             const plan = await client.query(
-                `SELECT id
+                `SELECT id, duration_days
                    FROM public.subscription_plans
                   WHERE type = 'trial'
                     AND is_active = true
@@ -443,17 +474,19 @@ router.post(
                 });
             }
 
+            const days = Math.max(
+                1,
+                Number(plan.rows[0].duration_days) || 7,
+            );
+
             await client.query(
                 `INSERT INTO public.driver_subscriptions
                     (driver_id, plan_id, status, starts_at, expires_at)
                  VALUES (
-                    $1,
-                    $2,
-                    'active',
-                    NOW(),
-                    NOW() + INTERVAL '7 days'
+                    $1, $2, 'active', NOW(),
+                    NOW() + make_interval(days => $3)
                  )`,
-                [req.driverId!, plan.rows[0].id],
+                [req.driverId!, plan.rows[0].id, days],
             );
 
             await client.query(
@@ -466,9 +499,7 @@ router.post(
 
             await client.query('COMMIT');
 
-            const subscription = await loadSubscription(
-                req.driverId!,
-            );
+            const subscription = await loadSubscription(req.driverId!);
 
             return res.status(201).json({
                 success: true,
@@ -477,7 +508,10 @@ router.post(
         } catch (err: any) {
             await client.query('ROLLBACK');
 
-            console.error('❌ /trial:', err?.message ?? err);
+            console.error(
+                '[DriverSubscription] /trial:',
+                err?.message ?? err,
+            );
 
             return res.status(500).json({
                 success: false,
@@ -490,7 +524,9 @@ router.post(
     },
 );
 
-// ── POST /initialize ─────────────────────────────────────────────────
+// ================================================================
+// POST /initialize
+// ================================================================
 
 router.post(
     '/initialize',
@@ -507,9 +543,7 @@ router.post(
                 });
             }
 
-            const psProvider = toPaystackProvider(
-                String(provider || ''),
-            );
+            const psProvider = toPaystackProvider(String(provider || ''));
 
             if (!psProvider) {
                 return res.status(400).json({
@@ -519,10 +553,9 @@ router.post(
                 });
             }
 
-            if (
-                !phone ||
-                String(phone).replace(/\D/g, '').length < 10
-            ) {
+            const normalizedPhone = String(phone || '').replace(/\D/g, '');
+
+            if (normalizedPhone.length < 10) {
                 return res.status(400).json({
                     success: false,
                     message: 'A valid phone number is required.',
@@ -530,36 +563,34 @@ router.post(
                 });
             }
 
-            const plan = await pool.query(
+            const planResult = await pool.query(
                 `SELECT id, price, currency
                    FROM public.subscription_plans
                   WHERE id = $1
-                    AND is_active = true`,
+                    AND is_active = true
+                    AND type <> 'trial'`,
                 [plan_id],
             );
 
-            if (plan.rows.length === 0) {
+            if (planResult.rows.length === 0) {
                 return res.status(404).json({
                     success: false,
-                    message: 'Plan not found.',
+                    message: 'Paid subscription plan not found.',
                     code: 'PLAN_NOT_FOUND',
                 });
             }
 
-            const p = plan.rows[0];
-            const amountPesewas = Math.round(
-                Number(p.price) * 100,
-            );
+            const plan = planResult.rows[0];
+            const amountPesewas = Math.round(Number(plan.price) * 100);
+            const currency = String(plan.currency || 'GHS').toUpperCase();
 
-            if (!amountPesewas || amountPesewas < 100) {
+            if (!Number.isFinite(amountPesewas) || amountPesewas < 100) {
                 return res.status(400).json({
                     success: false,
                     message: 'Plan amount is invalid.',
                     code: 'INVALID_AMOUNT',
                 });
             }
-
-            const currency = String(p.currency || 'GHS').toUpperCase();
 
             if (currency !== 'GHS') {
                 return res.status(400).json({
@@ -569,108 +600,67 @@ router.post(
                 });
             }
 
-            const driver = await pool.query(
-                `SELECT email
-                   FROM public.drivers
-                  WHERE id = $1`,
+            const driverResult = await pool.query(
+                `SELECT email FROM public.drivers WHERE id = $1`,
                 [req.driverId!],
             );
 
             const email =
-                driver.rows[0]?.email ||
+                driverResult.rows[0]?.email ||
                 `driver-${req.driverId}@tegaara.app`;
 
-            const charge = await paystackRequest(
-                '/charge',
-                'POST',
-                {
-                    email,
-                    amount: amountPesewas,
-                    currency,
-                    mobile_money: {
-                        phone: String(phone).replace(/\D/g, ''),
-                        provider: psProvider,
-                    },
+            const charge = await paystackRequest('/charge', 'POST', {
+                email,
+                amount: amountPesewas,
+                currency,
+                mobile_money: {
+                    phone: normalizedPhone,
+                    provider: psProvider,
                 },
-            );
+            });
 
             const data = charge.data?.data ?? {};
-            const reference: string = data.reference || '';
+            const reference = String(data.reference || '');
             const status = String(data.status || '').toLowerCase();
-
             const failure = resolvePaystackFailure(charge);
 
-            const isInsufficientFunds =
-                failure.insufficientFunds;
-
+            // Definite failure only.
             const isDefiniteFailure =
-                isInsufficientFunds ||
-                status === 'failed';
+                failure.insufficientFunds ||
+                status === 'failed' ||
+                status === 'reversed';
 
-            // A provider-declined payment must not remain pending.
             if (isDefiniteFailure) {
                 if (reference) {
                     await pool.query(
                         `INSERT INTO public.driver_subscription_payments
-                            (
-                                driver_id,
-                                plan_id,
-                                reference,
-                                amount,
-                                currency,
-                                provider,
-                                phone,
-                                status,
-                                created_at,
-                                updated_at
-                            )
-                         VALUES (
-                            $1, $2, $3, $4, $5, $6, $7,
-                            'failed', NOW(), NOW()
-                         )
+                            (driver_id, plan_id, reference, amount, currency,
+                             provider, phone, status, created_at, updated_at)
+                         VALUES ($1, $2, $3, $4, $5, $6, $7, 'failed', NOW(), NOW())
                          ON CONFLICT (reference) DO UPDATE
                             SET status = 'failed',
                                 updated_at = NOW()
-                          WHERE public.driver_subscription_payments.status
-                                <> 'success'`,
+                          WHERE public.driver_subscription_payments.status <> 'success'`,
                         [
                             req.driverId!,
-                            p.id,
+                            plan.id,
                             reference,
-                            Number(p.price),
+                            Number(plan.price),
                             currency,
                             psProvider,
-                            String(phone),
+                            normalizedPhone,
                         ],
                     );
                 }
 
                 return res.status(
-                    isInsufficientFunds ? 402 : 400,
+                    failure.insufficientFunds ? 402 : 400,
                 ).json({
                     success: false,
                     status: 'failed',
-                    code: isInsufficientFunds ? 'INSUFFICIENT_FUNDS' : failure.code,
-                    reference: reference || null,
-                    message: isInsufficientFunds
-                        ? 'Insufficient amount in your wallet. Please top up and try again.'
-                        : (
-                            data.display_text ||
-                            data.gateway_response ||
-                            data.message ||
-                            'Your payment could not be completed.'
-                        ),
-                });
-            }
-
-            if (!charge.ok && !reference) {
-                return res.status(502).json({
-                    success: false,
-                    status: 'failed',
                     code: failure.code,
-                    message:
-                        charge.data?.message ||
-                        'Could not start the payment. Please try again.',
+                    reference: reference || null,
+                    message: failure.message,
                 });
             }
 
@@ -679,36 +669,25 @@ router.post(
                     success: false,
                     status: 'failed',
                     code: 'PAYSTACK_REFERENCE_MISSING',
-                    message:
-                        charge.data?.message ||
-                        'Payment provider did not return a reference.',
+                    message: PAYMENT_FAILED_MESSAGE,
                 });
             }
 
-            // Save the pending payment attempt.
+            // Save pending payment.
             await pool.query(
                 `INSERT INTO public.driver_subscription_payments
-                    (
-                        driver_id,
-                        plan_id,
-                        reference,
-                        amount,
-                        currency,
-                        provider,
-                        phone,
-                        status,
-                        created_at
-                    )
-                 VALUES ($1, $2, $3, $4, $5, $6, $7, 'pending', NOW())
+                    (driver_id, plan_id, reference, amount, currency,
+                     provider, phone, status, created_at, updated_at)
+                 VALUES ($1, $2, $3, $4, $5, $6, $7, 'pending', NOW(), NOW())
                  ON CONFLICT (reference) DO NOTHING`,
                 [
                     req.driverId!,
-                    p.id,
+                    plan.id,
                     reference,
-                    Number(p.price),
+                    Number(plan.price),
                     currency,
                     psProvider,
-                    String(phone),
+                    normalizedPhone,
                 ],
             );
 
@@ -737,7 +716,7 @@ router.post(
             });
         } catch (err: any) {
             console.error(
-                '❌ /initialize:',
+                '[DriverSubscription] /initialize:',
                 err?.message ?? err,
             );
 
@@ -745,13 +724,15 @@ router.post(
                 success: false,
                 status: 'failed',
                 code: 'PAYMENT_INITIALIZATION_FAILED',
-                message: 'Could not start the payment.',
+                message: 'Could not start the payment. Please try again.',
             });
         }
     },
 );
 
-// ── POST /submit-otp ─────────────────────────────────────────────────
+// ================================================================
+// POST /submit-otp
+// ================================================================
 
 router.post(
     '/submit-otp',
@@ -765,16 +746,14 @@ router.post(
                     success: false,
                     status: 'send_otp',
                     code: 'OTP_SUBMISSION_FAILED',
-                    message: 'reference and otp are required.',
+                    message: 'Reference and verification code are required.',
                 });
             }
 
-            // Make sure the payment belongs to this driver.
             const payment = await pool.query(
-                `SELECT id, status
+                `SELECT id, status, plan_id
                    FROM public.driver_subscription_payments
-                  WHERE reference = $1
-                    AND driver_id = $2
+                  WHERE reference = $1 AND driver_id = $2
                   LIMIT 1`,
                 [reference, req.driverId!],
             );
@@ -789,50 +768,57 @@ router.post(
             }
 
             if (payment.rows[0].status === 'success') {
-                const subscription = await loadSubscription(
-                    req.driverId!,
-                );
-
                 return res.status(200).json({
                     success: true,
                     status: 'success',
                     alreadyApplied: true,
-                    subscription,
+                    subscription: await loadSubscription(req.driverId!),
+                });
+            }
+
+            if (payment.rows[0].status === 'failed') {
+                return res.status(400).json({
+                    success: false,
+                    status: 'failed',
+                    code: 'PAYMENT_FAILED',
+                    message: 'This payment attempt has failed. Start a new payment.',
                 });
             }
 
             const otpRes = await paystackRequest(
                 '/charge/submit_otp',
                 'POST',
-                {
-                    reference,
-                    otp,
-                },
+                { reference, otp: String(otp).trim() },
             );
 
             const data = otpRes.data?.data ?? {};
             const status = String(data.status || '').toLowerCase();
-
             const failure = resolvePaystackFailure(otpRes);
 
-            // Insufficient balance or provider transaction limit.
             if (failure.insufficientFunds) {
-                await markDriverPaymentFailed(
-                    reference,
-                    req.driverId!,
-                );
+                await markDriverPaymentFailed(reference, req.driverId!);
 
                 return res.status(402).json({
                     success: false,
                     status: 'failed',
                     code: 'INSUFFICIENT_FUNDS',
                     reference,
-                    message: 'Insufficient amount in your wallet. Please top up and try again.',
+                    message: INSUFFICIENT_FUNDS_MESSAGE,
                 });
             }
 
-            // Incorrect OTP or another OTP retry response.
-            // Do not permanently fail the payment here.
+            if (failure.code === 'MOMO_LIMIT_REACHED') {
+                await markDriverPaymentFailed(reference, req.driverId!);
+
+                return res.status(400).json({
+                    success: false,
+                    status: 'failed',
+                    code: 'MOMO_LIMIT_REACHED',
+                    reference,
+                    message: MOMO_LIMIT_MESSAGE,
+                });
+            }
+
             if (
                 status === 'send_otp' ||
                 status === 'send-otp' ||
@@ -844,28 +830,19 @@ router.post(
                     code: 'OTP_SUBMISSION_FAILED',
                     reference,
                     message:
-                        otpRes.data?.message ||
-                        'Incorrect OTP. Please try again.',
+                        'The verification code could not be accepted. Please check it and try again.',
                 });
             }
 
-            // Only a provider-reported failed charge is final.
             if (status === 'failed' || status === 'reversed') {
-                await markDriverPaymentFailed(
-                    reference,
-                    req.driverId!,
-                );
+                await markDriverPaymentFailed(reference, req.driverId!);
 
                 return res.status(400).json({
                     success: false,
                     status: 'failed',
                     code: failure.code,
                     reference,
-                    message:
-                        data.display_text ||
-                        data.gateway_response ||
-                        data.message ||
-                        'Your payment could not be completed.',
+                    message: failure.message,
                 });
             }
 
@@ -874,7 +851,7 @@ router.post(
                 status === 'successful' ||
                 status === 'completed'
             ) {
-                return await finalizeSuccessfulCharge(
+                return finalizeSuccessfulCharge(
                     reference,
                     req.driverId!,
                     res,
@@ -887,12 +864,11 @@ router.post(
                 needs_otp: false,
                 reference,
                 message:
-                    otpRes.data?.message ||
-                    'Payment is being processed.',
+                    'Your payment is being processed. Please wait and check your payment history.',
             });
         } catch (err: any) {
             console.error(
-                '❌ /submit-otp:',
+                '[DriverSubscription] /submit-otp:',
                 err?.message ?? err,
             );
 
@@ -900,205 +876,36 @@ router.post(
                 success: false,
                 status: 'pending',
                 code: 'OTP_SUBMISSION_ERROR',
-                message: 'Could not submit verification code.',
+                message: 'Could not submit verification code. Please try again.',
             });
         }
     },
 );
 
-// ── VERIFY HANDLER (Supports both GET and POST) ──────────────────────
-
-const verifyHandler = async (req: AuthedRequest, res: Response) => {
-    try {
-        const reference = firstParam(
-            req.params.reference,
-        );
-
-        if (!reference) {
-            return res.status(400).json({
-                success: false,
-                status: 'failed',
-                message: 'Missing payment reference.',
-            });
-        }
-
-        // Find the payment and confirm ownership.
-        const payment = await pool.query(
-            `SELECT status, plan_id
-               FROM public.driver_subscription_payments
-              WHERE reference = $1
-                AND driver_id = $2
-              LIMIT 1`,
-            [reference, req.driverId!],
-        );
-
-        if (payment.rows.length === 0) {
-            return res.status(404).json({
-                success: false,
-                status: 'failed',
-                message: 'Payment reference not found.',
-            });
-        }
-
-        if (payment.rows[0].status === 'success') {
-            const subscription = await loadSubscription(
-                req.driverId!,
-            );
-
-            return res.status(200).json({
-                success: true,
-                status: 'success',
-                alreadyApplied: true,
-                subscription,
-            });
-        }
-
-        if (payment.rows[0].status === 'failed') {
-            return res.status(200).json({
-                success: false,
-                status: 'failed',
-                code: 'PAYMENT_FAILED',
-                reference,
-                message:
-                    'This payment attempt failed. Please start a new payment.',
-            });
-        }
-
-        // Ask Paystack for the current charge status.
-        const check = await paystackRequest(
-            `/charge/${encodeURIComponent(reference)}`,
-            'GET',
-        );
-
-        const data = check.data?.data ?? {};
-        const status = String(data.status || '').toLowerCase();
-
-        const failure = resolvePaystackFailure(check);
-
-        // Provider has explicitly rejected the payment.
-        if (failure.insufficientFunds) {
-            await markDriverPaymentFailed(
-                reference,
-                req.driverId!,
-            );
-
-            return res.status(402).json({
-                success: false,
-                status: 'failed',
-                code: 'INSUFFICIENT_FUNDS',
-                reference,
-                message: 'Insufficient amount in your wallet. Please top up and try again.',
-            });
-        }
-
-        // Do not mark a payment failed just because the Paystack
-        // verification API itself returned an error.
-        if (!check.ok) {
-            return res.status(200).json({
-                success: false,
-                status: 'pending',
-                code: 'PAYMENT_VERIFICATION_PENDING',
-                reference,
-                message:
-                    check.data?.message ||
-                    'Could not confirm the payment yet. Please try again.',
-            });
-        }
-
-        if (
-            status === 'success' ||
-            status === 'successful' ||
-            status === 'completed'
-        ) {
-            return await finalizeSuccessfulCharge(
-                reference,
-                req.driverId!,
-                res,
-                payment.rows[0].plan_id,
-            );
-        }
-
-        if (
-            status === 'send_otp' ||
-            status === 'send-otp'
-        ) {
-            return res.status(200).json({
-                success: false,
-                status: 'send_otp',
-                needs_otp: true,
-                reference,
-                message: data.display_text || '',
-            });
-        }
-
-        if (status === 'failed' || status === 'reversed') {
-            await markDriverPaymentFailed(
-                reference,
-                req.driverId!,
-            );
-
-            return res.status(200).json({
-                success: false,
-                status: 'failed',
-                code: failure.code,
-                reference,
-                message:
-                    data.display_text ||
-                    data.gateway_response ||
-                    data.message ||
-                    'Payment failed.',
-            });
-        }
-
-        return res.status(200).json({
-            success: false,
-            status: status || 'pending',
-            reference,
-            message:
-                check.data?.message ||
-                'Payment is pending. Please wait.',
-        });
-    } catch (err: any) {
-        console.error(
-            '❌ /verify:',
-            err?.message ?? err,
-        );
-
-        return res.status(500).json({
-            success: false,
-            status: 'pending',
-            code: 'PAYMENT_VERIFICATION_ERROR',
-            message: 'Could not verify payment.',
-        });
-    }
-};
-
-router.get('/verify/:reference', requireDriver, verifyHandler);
-router.post('/verify/:reference', requireDriver, verifyHandler);
-
-// ── Finalize successful payment ──────────────────────────────────────
+// ================================================================
+// FINALIZE SUCCESSFUL PAYMENT
+// Only called after Paystack reports success.
+// ================================================================
 
 async function finalizeSuccessfulCharge(
     reference: string,
     driverId: number,
     res: Response,
-    knownPlanId?: number,
 ): Promise<Response> {
     const client = await pool.connect();
 
     try {
         await client.query('BEGIN');
 
-        const pay = await client.query(
+        const paymentResult = await client.query(
             `SELECT id, plan_id, status
                FROM public.driver_subscription_payments
-              WHERE reference = $1
-                AND driver_id = $2
+              WHERE reference = $1 AND driver_id = $2
               FOR UPDATE`,
             [reference, driverId],
         );
 
-        if (pay.rows.length === 0) {
+        if (paymentResult.rows.length === 0) {
             await client.query('ROLLBACK');
 
             return res.status(404).json({
@@ -1108,33 +915,38 @@ async function finalizeSuccessfulCharge(
             });
         }
 
-        const row = pay.rows[0];
+        const payment = paymentResult.rows[0];
 
-        if (row.status === 'success') {
+        if (payment.status === 'success') {
             await client.query('COMMIT');
-
-            const subscription = await loadSubscription(
-                driverId,
-            );
 
             return res.status(200).json({
                 success: true,
                 status: 'success',
                 alreadyApplied: true,
-                subscription,
+                subscription: await loadSubscription(driverId),
             });
         }
 
-        const planId = knownPlanId ?? row.plan_id;
+        if (payment.status === 'failed') {
+            await client.query('ROLLBACK');
 
-        const plan = await client.query(
+            return res.status(409).json({
+                success: false,
+                status: 'failed',
+                code: 'PAYMENT_ALREADY_FAILED',
+                message: 'This payment attempt has already failed.',
+            });
+        }
+
+        const planResult = await client.query(
             `SELECT duration_days
                FROM public.subscription_plans
-              WHERE id = $1`,
-            [planId],
+              WHERE id = $1 AND is_active = true`,
+            [payment.plan_id],
         );
 
-        if (plan.rows.length === 0) {
+        if (planResult.rows.length === 0) {
             await client.query('ROLLBACK');
 
             return res.status(404).json({
@@ -1147,28 +959,41 @@ async function finalizeSuccessfulCharge(
 
         const days = Math.max(
             1,
-            Number(plan.rows[0].duration_days) || 30,
+            Number(planResult.rows[0].duration_days) || 30,
         );
 
-        // Extend from the current active expiry if one exists.
-        // Otherwise start the new subscription immediately.
+        // Lock driver row to serialize subscription renewals.
+        await client.query(
+            `SELECT id
+               FROM public.drivers
+              WHERE id = $1
+              FOR UPDATE`,
+            [driverId],
+        );
+
+        const expiryResult = await client.query(
+            `SELECT MAX(expires_at) AS latest_expiry
+               FROM public.driver_subscriptions
+              WHERE driver_id = $1
+                AND status = 'active'
+                AND expires_at > NOW()`,
+            [driverId],
+        );
+
+        const latestExpiry = expiryResult.rows[0]?.latest_expiry ?? null;
+
         await client.query(
             `INSERT INTO public.driver_subscriptions
-                (
-                    driver_id,
-                    plan_id,
-                    status,
-                    starts_at,
-                    expires_at
-                )
+                (driver_id, plan_id, status, starts_at, expires_at)
              VALUES (
                 $1,
                 $2,
                 'active',
-                NOW(),
-                NOW() + make_interval(days => $3)
+                GREATEST(COALESCE($3::timestamptz, NOW()), NOW()),
+                GREATEST(COALESCE($3::timestamptz, NOW()), NOW())
+                    + make_interval(days => $4)
              )`,
-            [driverId, planId, days],
+            [driverId, payment.plan_id, latestExpiry, days],
         );
 
         await client.query(
@@ -1177,26 +1002,22 @@ async function finalizeSuccessfulCharge(
                     paid_at = NOW(),
                     updated_at = NOW()
               WHERE id = $1`,
-            [row.id],
+            [payment.id],
         );
 
         await client.query('COMMIT');
-
-        const subscription = await loadSubscription(
-            driverId,
-        );
 
         return res.status(200).json({
             success: true,
             status: 'success',
             alreadyApplied: false,
-            subscription,
+            subscription: await loadSubscription(driverId),
         });
     } catch (err: any) {
         await client.query('ROLLBACK');
 
         console.error(
-            '❌ finalizeSuccessfulCharge:',
+            '[DriverSubscription] finalizeSuccessfulCharge:',
             err?.message ?? err,
         );
 
@@ -1205,14 +1026,178 @@ async function finalizeSuccessfulCharge(
             status: 'pending',
             code: 'PAYMENT_CREDIT_PENDING',
             message:
-                'Payment confirmed. Activating subscription. Please check again shortly.',
+                'Payment confirmed. Your subscription is being activated. Please check again shortly.',
         });
     } finally {
         client.release();
     }
 }
 
-// ── GET /payments ────────────────────────────────────────────────────
+// ================================================================
+// PAYMENT VERIFICATION
+// ================================================================
+
+const verifyHandler = async (
+    req: AuthedRequest,
+    res: Response,
+): Promise<Response | void> => {
+    try {
+        const reference = firstParam(req.params.reference);
+
+        if (!reference) {
+            return res.status(400).json({
+                success: false,
+                status: 'failed',
+                message: 'Missing payment reference.',
+            });
+        }
+
+        const paymentResult = await pool.query(
+            `SELECT status, plan_id
+               FROM public.driver_subscription_payments
+              WHERE reference = $1 AND driver_id = $2
+              LIMIT 1`,
+            [reference, req.driverId!],
+        );
+
+        if (paymentResult.rows.length === 0) {
+            return res.status(404).json({
+                success: false,
+                status: 'failed',
+                message: 'Payment reference not found.',
+            });
+        }
+
+        const payment = paymentResult.rows[0];
+
+        if (payment.status === 'success') {
+            return res.status(200).json({
+                success: true,
+                status: 'success',
+                alreadyApplied: true,
+                subscription: await loadSubscription(req.driverId!),
+            });
+        }
+
+        if (payment.status === 'failed') {
+            return res.status(200).json({
+                success: false,
+                status: 'failed',
+                code: 'PAYMENT_FAILED',
+                reference,
+                message:
+                    'This payment attempt failed. Please start a new payment.',
+            });
+        }
+
+        const check = await paystackRequest(
+            `/charge/${encodeURIComponent(reference)}`,
+            'GET',
+        );
+
+        const data = check.data?.data ?? {};
+        const status = String(data.status || '').toLowerCase();
+        const failure = resolvePaystackFailure(check);
+
+        if (failure.insufficientFunds) {
+            await markDriverPaymentFailed(reference, req.driverId!);
+
+            return res.status(402).json({
+                success: false,
+                status: 'failed',
+                code: 'INSUFFICIENT_FUNDS',
+                reference,
+                message: INSUFFICIENT_FUNDS_MESSAGE,
+            });
+        }
+
+        if (failure.code === 'MOMO_LIMIT_REACHED') {
+            await markDriverPaymentFailed(reference, req.driverId!);
+
+            return res.status(200).json({
+                success: false,
+                status: 'failed',
+                code: 'MOMO_LIMIT_REACHED',
+                reference,
+                message: MOMO_LIMIT_MESSAGE,
+            });
+        }
+
+        // Verification API errors do not automatically mean payment failed.
+        if (!check.ok) {
+            return res.status(200).json({
+                success: false,
+                status: 'pending',
+                code: 'PAYMENT_VERIFICATION_PENDING',
+                reference,
+                message:
+                    'We could not confirm your payment yet. Please wait and check your payment history.',
+            });
+        }
+
+        if (
+            status === 'success' ||
+            status === 'successful' ||
+            status === 'completed'
+        ) {
+            return finalizeSuccessfulCharge(
+                reference,
+                req.driverId!,
+                res,
+            );
+        }
+
+        if (status === 'send_otp' || status === 'send-otp') {
+            return res.status(200).json({
+                success: false,
+                status: 'send_otp',
+                needs_otp: true,
+                reference,
+                message:
+                    'Enter the verification code sent to your phone.',
+            });
+        }
+
+        if (status === 'failed' || status === 'reversed') {
+            await markDriverPaymentFailed(reference, req.driverId!);
+
+            return res.status(200).json({
+                success: false,
+                status: 'failed',
+                code: failure.code,
+                reference,
+                message: failure.message,
+            });
+        }
+
+        return res.status(200).json({
+            success: false,
+            status: status || 'pending',
+            reference,
+            message:
+                'Your payment is still being processed. Please wait and check your payment history.',
+        });
+    } catch (err: any) {
+        console.error(
+            '[DriverSubscription] /verify:',
+            err?.message ?? err,
+        );
+
+        return res.status(500).json({
+            success: false,
+            status: 'pending',
+            code: 'PAYMENT_VERIFICATION_ERROR',
+            message: 'Could not verify payment. Please try again.',
+        });
+    }
+};
+
+router.get('/verify/:reference', requireDriver, verifyHandler);
+router.post('/verify/:reference', requireDriver, verifyHandler);
+
+// ================================================================
+// GET /payments
+// ================================================================
 
 router.get(
     '/payments',
@@ -1250,7 +1235,7 @@ router.get(
             });
         } catch (err: any) {
             console.error(
-                '❌ /payments:',
+                '[DriverSubscription] /payments:',
                 err?.message ?? err,
             );
 
