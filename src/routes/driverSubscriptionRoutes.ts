@@ -26,7 +26,7 @@ interface PaystackFailure {
 }
 
 const INSUFFICIENT_FUNDS_MESSAGE =
-    'Insufficient balance in your Mobile Money wallet. Please top up and try again.';
+    'Insufficient amount in your wallet. Please top up and try again.';
 
 const MOMO_LIMIT_MESSAGE =
     'Your Mobile Money transaction limit has been reached. Please contact your network provider or try again later.';
@@ -207,41 +207,19 @@ function resolvePaystackFailure(
         .replace(/[_-]+/g, ' ');
 
     // ------------------------------------------------------------
-    // 1. MOBILE MONEY TRANSACTION / PAYER LIMIT
+    // 1. DEFINITE INSUFFICIENT MOBILE MONEY BALANCE
     // ------------------------------------------------------------
-
-    const limitReached =
-        combined.includes('payer has reached their limit') ||
-        combined.includes('payer has reached the limit') ||
-        combined.includes('payer limit reached') ||
-        combined.includes('transaction limit reached') ||
-        combined.includes('daily limit exceeded') ||
-        combined.includes('weekly limit exceeded') ||
-        combined.includes('monthly limit exceeded') ||
-        combined.includes('limit exceeded') ||
-        combined.includes('payee limit reached') ||
-        combined.includes('payee limit') ||
-        combined.includes('maximum transaction limit') ||
-        combined.includes('transaction exceeds limit') ||
-        combined.includes('low balance or payee limit reached') ||
-        combined.includes('not allowed');
-
-    if (limitReached) {
-        return {
-            code: 'MOMO_LIMIT_REACHED',
-            message: MOMO_LIMIT_MESSAGE,
-            insufficientFunds: false,
-        };
-    }
-
-    // ------------------------------------------------------------
-    // 2. DEFINITE INSUFFICIENT MOBILE MONEY BALANCE
-    // ------------------------------------------------------------
-
+    // Paystack's `low_balance_or_payee_limit_reached_or_not_allowed`
+    // code is ambiguous, but in practice it almost always means the
+    // payer's wallet is short. Treat it the same way the passenger
+    // subscription route does, so the driver gets an actionable
+    // "top up" message instead of a generic failure.
     const insufficientFunds =
+        combined.includes('low balance or payee limit reached') ||
         combined.includes('insufficient funds') ||
         combined.includes('insufficient fund') ||
         combined.includes('insufficient balance') ||
+        combined.includes('insufficient amount') ||
         combined.includes('low balance') ||
         combined.includes('balance is low') ||
         combined.includes('balance too low') ||
@@ -249,7 +227,8 @@ function resolvePaystackFailure(
         combined.includes('not enough money') ||
         combined.includes('no funds') ||
         combined.includes('not sufficient funds') ||
-        combined.includes('declined due to insufficient');
+        combined.includes('declined due to insufficient') ||
+        combined.includes('cannot perform this transaction');
 
     if (insufficientFunds) {
         return {
@@ -260,9 +239,32 @@ function resolvePaystackFailure(
     }
 
     // ------------------------------------------------------------
+    // 2. MOBILE MONEY TRANSACTION / PAYER LIMIT
+    // ------------------------------------------------------------
+    const limitReached =
+        combined.includes('payer has reached their limit') ||
+        combined.includes('payer has reached the limit') ||
+        combined.includes('payer limit reached') ||
+        combined.includes('transaction limit reached') ||
+        combined.includes('daily limit exceeded') ||
+        combined.includes('weekly limit exceeded') ||
+        combined.includes('monthly limit exceeded') ||
+        combined.includes('limit exceeded') ||
+        combined.includes('payee limit reached') ||
+        combined.includes('maximum transaction limit') ||
+        combined.includes('transaction exceeds limit');
+
+    if (limitReached) {
+        return {
+            code: 'MOMO_LIMIT_REACHED',
+            message: MOMO_LIMIT_MESSAGE,
+            insufficientFunds: false,
+        };
+    }
+
+    // ------------------------------------------------------------
     // 3. OTHER PAYMENT ERRORS
     // ------------------------------------------------------------
-
     return {
         code:
             rawCode.trim().toUpperCase().replace(/[^A-Z0-9_]+/g, '_') ||
