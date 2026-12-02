@@ -1,4 +1,3 @@
-
 import { Router, Request, Response, NextFunction } from 'express';
 import pool from '../config/database';
 import { firebaseAuth } from '../config/firebase';
