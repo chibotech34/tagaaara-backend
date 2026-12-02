@@ -32,7 +32,7 @@ const MOMO_LIMIT_MESSAGE =
     'Your Mobile Money transaction limit has been reached. Please contact your network provider or try again later.';
 
 const PAYMENT_FAILED_MESSAGE =
-    'Your Mobile Money payment could not be completed. Please try again.';
+    'Your Mobile Money payment could not be completed. Please check your wallet and try again.';
 
 // ================================================================
 // AUTHENTICATION
@@ -184,24 +184,30 @@ function resolvePaystackFailure(
     const root = response?.data ?? {};
     const data = root?.data ?? {};
 
+    // Inspect multiple fields. Paystack may place the useful
+    // failure reason in different fields depending on the provider.
     const rawCode = String(
-        data.code ?? root.code ?? '',
-    );
-
-    const rawMessage = String(
-        data.display_text ??
-        data.gateway_response ??
-        data.message ??
-        root.message ??
+        data.code ??
+        root.code ??
         '',
     );
 
-    const combined = `${rawCode} ${rawMessage}`
+    const rawMessages = [
+        data.display_text,
+        data.gateway_response,
+        data.message,
+        root.message,
+        root.error,
+    ]
+        .filter(Boolean)
+        .map((value: unknown) => String(value));
+
+    const combined = `${rawCode} ${rawMessages.join(' ')}`
         .toLowerCase()
         .replace(/[_-]+/g, ' ');
 
     // ------------------------------------------------------------
-    // 1. MOBILE MONEY TRANSACTION LIMIT
+    // 1. MOBILE MONEY TRANSACTION / PAYER LIMIT
     // ------------------------------------------------------------
 
     const limitReached =
@@ -210,8 +216,15 @@ function resolvePaystackFailure(
         combined.includes('payer limit reached') ||
         combined.includes('transaction limit reached') ||
         combined.includes('daily limit exceeded') ||
+        combined.includes('weekly limit exceeded') ||
+        combined.includes('monthly limit exceeded') ||
         combined.includes('limit exceeded') ||
-        combined.includes('payee limit reached');
+        combined.includes('payee limit reached') ||
+        combined.includes('payee limit') ||
+        combined.includes('maximum transaction limit') ||
+        combined.includes('transaction exceeds limit') ||
+        combined.includes('low balance or payee limit reached') ||
+        combined.includes('not allowed');
 
     if (limitReached) {
         return {
@@ -222,7 +235,7 @@ function resolvePaystackFailure(
     }
 
     // ------------------------------------------------------------
-    // 2. INSUFFICIENT MOBILE MONEY BALANCE
+    // 2. DEFINITE INSUFFICIENT MOBILE MONEY BALANCE
     // ------------------------------------------------------------
 
     const insufficientFunds =
@@ -260,7 +273,7 @@ function resolvePaystackFailure(
 }
 
 // ================================================================
-// MARK PAYMENT FAILED
+// PAYMENT FAILURE HELPERS
 // ================================================================
 
 async function markDriverPaymentFailed(
@@ -275,6 +288,22 @@ async function markDriverPaymentFailed(
             AND driver_id = $2
             AND status <> 'success'`,
         [reference, driverId],
+    );
+}
+
+function isSuccessfulStatus(status: string): boolean {
+    return (
+        status === 'success' ||
+        status === 'successful' ||
+        status === 'completed'
+    );
+}
+
+function isOtpStatus(status: string): boolean {
+    return (
+        status === 'send_otp' ||
+        status === 'send-otp' ||
+        status === 'otp'
     );
 }
 
@@ -624,11 +653,17 @@ router.post(
             const status = String(data.status || '').toLowerCase();
             const failure = resolvePaystackFailure(charge);
 
-            // Definite failure only.
+            // A definite failure must not be treated as a pending payment.
             const isDefiniteFailure =
                 failure.insufficientFunds ||
+                failure.code === 'MOMO_LIMIT_REACHED' ||
                 status === 'failed' ||
-                status === 'reversed';
+                status === 'reversed' ||
+                (
+                    !charge.ok &&
+                    charge.status >= 400 &&
+                    charge.status < 500
+                );
 
             if (isDefiniteFailure) {
                 if (reference) {
@@ -653,14 +688,26 @@ router.post(
                     );
                 }
 
+                const failureCode = failure.insufficientFunds
+                    ? 'INSUFFICIENT_FUNDS'
+                    : failure.code === 'MOMO_LIMIT_REACHED'
+                        ? 'MOMO_LIMIT_REACHED'
+                        : failure.code || 'PAYMENT_FAILED';
+
+                const failureMessage = failure.insufficientFunds
+                    ? INSUFFICIENT_FUNDS_MESSAGE
+                    : failure.code === 'MOMO_LIMIT_REACHED'
+                        ? MOMO_LIMIT_MESSAGE
+                        : PAYMENT_FAILED_MESSAGE;
+
                 return res.status(
                     failure.insufficientFunds ? 402 : 400,
                 ).json({
                     success: false,
                     status: 'failed',
-                    code: failure.code,
+                    code: failureCode,
                     reference: reference || null,
-                    message: failure.message,
+                    message: failureMessage,
                 });
             }
 
@@ -691,10 +738,7 @@ router.post(
                 ],
             );
 
-            const needsOtp =
-                status === 'send_otp' ||
-                status === 'send-otp' ||
-                status === 'otp';
+            const needsOtp = isOtpStatus(status);
 
             return res.status(200).json({
                 success: true,
@@ -819,9 +863,9 @@ router.post(
                 });
             }
 
+            // An incorrect OTP should allow the user to try again.
             if (
-                status === 'send_otp' ||
-                status === 'send-otp' ||
+                isOtpStatus(status) ||
                 (!otpRes.ok && otpRes.status === 400)
             ) {
                 return res.status(400).json({
@@ -846,11 +890,7 @@ router.post(
                 });
             }
 
-            if (
-                status === 'success' ||
-                status === 'successful' ||
-                status === 'completed'
-            ) {
+            if (isSuccessfulStatus(status)) {
                 return finalizeSuccessfulCharge(
                     reference,
                     req.driverId!,
@@ -1135,11 +1175,7 @@ const verifyHandler = async (
             });
         }
 
-        if (
-            status === 'success' ||
-            status === 'successful' ||
-            status === 'completed'
-        ) {
+        if (isSuccessfulStatus(status)) {
             return finalizeSuccessfulCharge(
                 reference,
                 req.driverId!,
@@ -1147,7 +1183,7 @@ const verifyHandler = async (
             );
         }
 
-        if (status === 'send_otp' || status === 'send-otp') {
+        if (isOtpStatus(status)) {
             return res.status(200).json({
                 success: false,
                 status: 'send_otp',
