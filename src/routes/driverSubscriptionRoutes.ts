@@ -315,27 +315,63 @@ function isOtpStatus(status: string): boolean {
 async function loadSubscription(
     driverId: number,
 ): Promise<any | null> {
+    // Expire any subscription whose expiry has passed. Do this for both
+    // active and trial statuses because either status can grant ride access.
+    await pool.query(
+        `UPDATE public.driver_subscriptions
+            SET status = 'expired',
+                updated_at = NOW()
+          WHERE driver_id = $1
+            AND LOWER(BTRIM(status)) IN ('active', 'trial')
+            AND expires_at IS NOT NULL
+            AND expires_at <= NOW()`,
+        [driverId],
+    );
+
+    // IMPORTANT:
+    // Do not blindly select the newest row. A driver can have an older
+    // still-valid subscription and a newer expired/cancelled/pending row.
+    // Prefer a subscription that is valid RIGHT NOW, then fall back to the
+    // newest record only when no currently-valid subscription exists.
     const result = await pool.query(
         `SELECT
             ds.id,
             ds.driver_id,
             ds.plan_id,
-            ds.status,
+            LOWER(BTRIM(ds.status)) AS status,
             ds.starts_at,
             ds.expires_at,
             ds.created_at,
             ds.updated_at,
-            sp.name AS plan_name,
-            sp.type AS plan_type,
+            COALESCE(sp.name, 'Subscription') AS plan_name,
+            COALESCE(sp.type, '') AS plan_type,
             sp.price AS plan_price,
-            sp.currency AS plan_currency,
+            COALESCE(sp.currency, 'GHS') AS plan_currency,
             sp.duration_days AS plan_duration_days,
-            d.trial_used
+            COALESCE(d.trial_used, FALSE) AS trial_used
          FROM public.driver_subscriptions ds
-         JOIN public.subscription_plans sp ON sp.id = ds.plan_id
-         JOIN public.drivers d ON d.id = ds.driver_id
+         LEFT JOIN public.subscription_plans sp
+           ON sp.id = ds.plan_id
+         JOIN public.drivers d
+           ON d.id = ds.driver_id
          WHERE ds.driver_id = $1
-         ORDER BY ds.created_at DESC, ds.id DESC
+         ORDER BY
+            CASE
+              WHEN LOWER(BTRIM(ds.status)) IN ('active', 'trial')
+               AND (ds.starts_at IS NULL OR ds.starts_at <= NOW())
+               AND (ds.expires_at IS NULL OR ds.expires_at > NOW())
+              THEN 0
+              ELSE 1
+            END ASC,
+            CASE
+              WHEN LOWER(BTRIM(ds.status)) IN ('active', 'trial')
+               AND (ds.starts_at IS NULL OR ds.starts_at <= NOW())
+               AND (ds.expires_at IS NULL OR ds.expires_at > NOW())
+              THEN ds.expires_at
+              ELSE NULL
+            END DESC NULLS FIRST,
+            ds.created_at DESC NULLS LAST,
+            ds.id DESC
          LIMIT 1`,
         [driverId],
     );
@@ -344,26 +380,15 @@ async function loadSubscription(
 
     const row = result.rows[0];
 
-    if (
-        row.status === 'active' &&
-        row.expires_at &&
-        new Date(row.expires_at).getTime() <= Date.now()
-    ) {
-        await pool.query(
-            `UPDATE public.driver_subscriptions
-                SET status = 'expired',
-                    updated_at = NOW()
-              WHERE id = $1`,
-            [row.id],
-        );
-
-        row.status = 'expired';
-    }
-
     return {
         ...row,
         type: row.plan_type,
         trial_used: !!row.trial_used,
+        // Explicit flags make the API response easier to inspect from Flutter.
+        is_active:
+            ['active', 'trial'].includes(String(row.status).toLowerCase()) &&
+            (!row.starts_at || new Date(row.starts_at).getTime() <= Date.now()) &&
+            (!row.expires_at || new Date(row.expires_at).getTime() > Date.now()),
     };
 }
 
@@ -407,8 +432,22 @@ router.get(
         try {
             const subscription = await loadSubscription(req.driverId!);
 
+            const hasActiveSubscription = Boolean(
+                subscription?.is_active === true,
+            );
+
+            console.info('[DriverSubscription] /current', {
+                driverId: req.driverId,
+                subscriptionId: subscription?.id ?? null,
+                status: subscription?.status ?? null,
+                startsAt: subscription?.starts_at ?? null,
+                expiresAt: subscription?.expires_at ?? null,
+                isActive: hasActiveSubscription,
+            });
+
             return res.status(200).json({
                 success: true,
+                has_active_subscription: hasActiveSubscription,
                 subscription,
             });
         } catch (err: any) {
@@ -469,8 +508,10 @@ router.post(
                 `SELECT id
                    FROM public.driver_subscriptions
                   WHERE driver_id = $1
-                    AND status = 'active'
+                    AND LOWER(BTRIM(status)) IN ('active', 'trial')
+                    AND (starts_at IS NULL OR starts_at <= NOW())
                     AND (expires_at IS NULL OR expires_at > NOW())
+                  ORDER BY expires_at DESC NULLS FIRST, created_at DESC
                   LIMIT 1`,
                 [req.driverId!],
             );

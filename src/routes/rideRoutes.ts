@@ -310,10 +310,6 @@ async function notifyNearbyDrivers(
                 ft.token
             FROM public.drivers d
 
-            INNER JOIN public.driver_wallets dw
-                ON dw.driver_id = d.id
-               AND dw.balance >= dw.minimum_balance
-
             INNER JOIN public.fcm_tokens ft
                 ON ft.user_id = d.uid
 
@@ -321,6 +317,14 @@ async function notifyNearbyDrivers(
               AND d.is_available = true
               AND d.status = 'approved'
               AND ft.token IS NOT NULL
+              AND EXISTS (
+                    SELECT 1
+                    FROM public.driver_subscriptions ds
+                    WHERE ds.driver_id = d.id
+                      AND ds.status IN ('active', 'trial')
+                      AND ds.starts_at <= NOW()
+                      AND ds.expires_at > NOW()
+              )
               AND ST_DWithin(
                     d.location::geography,
                     ST_SetSRID(
@@ -350,7 +354,7 @@ async function notifyNearbyDrivers(
 
         if (tokens.length === 0) {
             console.log(
-                `ℹ️ No nearby funded drivers with FCM tokens for ride ${rideId}`
+                `ℹ️ No nearby subscribed drivers with FCM tokens for ride ${rideId}`
             );
             return;
         }
@@ -978,7 +982,15 @@ router.get(
                         full_name,
                         status,
                         is_online,
-                        is_available
+                        is_available,
+                        EXISTS (
+                            SELECT 1
+                            FROM public.driver_subscriptions ds
+                            WHERE ds.driver_id = drivers.id
+                              AND ds.status IN ('active', 'trial')
+                              AND ds.starts_at <= NOW()
+                              AND ds.expires_at > NOW()
+                        ) AS has_active_subscription
                     FROM public.drivers
                     WHERE uid = $1::text
                     LIMIT 1
@@ -999,7 +1011,8 @@ router.get(
             if (
                 driver.status !== 'approved' ||
                 !driver.is_online ||
-                !driver.is_available
+                !driver.is_available ||
+                !driver.has_active_subscription
             ) {
                 return res.status(200).json([]);
             }
@@ -1110,7 +1123,15 @@ router.get(
                     is_online,
                     is_available,
                     current_latitude,
-                    current_longitude
+                    current_longitude,
+                    EXISTS (
+                        SELECT 1
+                        FROM public.driver_subscriptions ds
+                        WHERE ds.driver_id = drivers.id
+                          AND ds.status IN ('active', 'trial')
+                          AND ds.starts_at <= NOW()
+                          AND ds.expires_at > NOW()
+                    ) AS has_active_subscription
                 FROM public.drivers
                 WHERE uid = $1::text
                 LIMIT 1
@@ -1129,7 +1150,8 @@ router.get(
 
             if (
                 driver.status !== 'approved' ||
-                !driver.is_online
+                !driver.is_online ||
+                !driver.has_active_subscription
             ) {
                 console.log(
                     `ℹ️ Pending rides: driver ${uid} not eligible ` +
@@ -1541,59 +1563,36 @@ router.post(
                 });
             }
 
-            const walletResult = await client.query(
+            // A driver can accept rides only while a paid or trial
+            // subscription is active and its expiry is still in the future.
+            const subscriptionResult = await client.query(
                 `
                 SELECT
                     id,
-                    balance,
-                    minimum_balance
-                FROM public.driver_wallets
+                    status,
+                    starts_at,
+                    expires_at
+                FROM public.driver_subscriptions
                 WHERE driver_id = $1
+                  AND status IN ('active', 'trial')
+                  AND starts_at <= NOW()
+                  AND expires_at > NOW()
+                ORDER BY expires_at DESC
+                LIMIT 1
                 FOR UPDATE
                 `,
                 [driver.id]
             );
 
-            if (walletResult.rows.length === 0) {
+            if (subscriptionResult.rows.length === 0) {
                 await client.query('ROLLBACK');
 
-                return res.status(402).json({
+                return res.status(403).json({
                     success: false,
-                    code: 'WALLET_NOT_FOUND',
+                    code: 'SUBSCRIPTION_REQUIRED',
                     message:
-                        'Your driver wallet has not been created yet. ' +
-                        'Please open your wallet and top up before accepting rides.',
-                });
-            }
-
-            const wallet = walletResult.rows[0];
-            const walletBalance = Number(wallet.balance);
-            const walletMinimum = Number(wallet.minimum_balance);
-
-            if (
-                !Number.isFinite(walletBalance) ||
-                !Number.isFinite(walletMinimum) ||
-                walletBalance < walletMinimum
-            ) {
-                await client.query('ROLLBACK');
-
-                const shortfall = Number(
-                    Math.max(
-                        0,
-                        walletMinimum - walletBalance
-                    ).toFixed(2)
-                );
-
-                return res.status(402).json({
-                    success: false,
-                    code: 'INSUFFICIENT_WALLET_BALANCE',
-                    message:
-                        `You need at least GH₵${walletMinimum.toFixed(2)} ` +
-                        `in your wallet to accept a ride. Top up ` +
-                        `GH₵${shortfall.toFixed(2)} and try again.`,
-                    balance: walletBalance,
-                    minimum_balance: walletMinimum,
-                    shortfall,
+                        'You need an active driver subscription to accept rides. ' +
+                        'Please subscribe or renew your plan.',
                 });
             }
 
