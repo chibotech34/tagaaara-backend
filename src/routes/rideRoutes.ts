@@ -1836,28 +1836,41 @@ router.post(
 
             const ride = updateResult.rows[0];
 
-            await notifyPassenger({
-                passengerId: Number(ride.passenger_id),
-                title: 'Driver has arrived',
-                body: `${driver.full_name || 'Your driver'} is waiting at the pickup point.`,
-                notificationType: 'ride_arrived',
-                targetScreen: 'track_ride',
-                status: 'arrived',
-                rideId: Number(ride.id),
-                extraData: {
-                    driverName: driver.full_name || 'Driver',
-                },
-            });
+            // The ride status update is the critical operation. Push notification
+            // delivery must not turn a successful status update into an HTTP 500.
+            try {
+                await notifyPassenger({
+                    passengerId: Number(ride.passenger_id),
+                    title: 'Driver has arrived',
+                    body: `${driver.full_name || 'Your driver'} is waiting at the pickup point.`,
+                    notificationType: 'ride_arrived',
+                    targetScreen: 'track_ride',
+                    status: 'arrived',
+                    rideId: Number(ride.id),
+                    extraData: {
+                        driverName: driver.full_name || 'Driver',
+                    },
+                });
+            } catch (notificationError) {
+                console.error(
+                    '⚠️ Ride was marked arrived, but passenger notification failed:',
+                    notificationError
+                );
+            }
 
             return res.status(200).json({
                 success: true,
                 message: 'Marked as arrived.',
+                ride: { id: Number(ride.id), rideId: Number(ride.id), status: 'arrived' },
             });
         } catch (error) {
-            console.error('❌ POST /rides/:id/arrive error:', error);
-            return res
-                .status(500)
-                .json({ success: false, message: 'Failed to mark arrived.' });
+            console.error('❌ POST /rides/:id/arrive database/server error:', error);
+            return res.status(500).json({
+                success: false,
+                code: 'MARK_ARRIVED_FAILED',
+                message: 'Failed to mark ride as arrived.',
+                // Keep the detailed error in server logs, not in the public response.
+            });
         }
     }
 );
