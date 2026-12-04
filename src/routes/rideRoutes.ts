@@ -757,11 +757,20 @@ router.post(
                     ? ride_type.trim()
                     : 'standard';
 
+            const allowedPaymentMethods = [
+                'cash', 'mtn_momo', 'telecel_cash', 'airteltigo_money', 'card',
+            ];
             const paymentMethod =
-                typeof payment_method === 'string' &&
-                    payment_method.trim()
-                    ? payment_method.trim()
+                typeof payment_method === 'string' && payment_method.trim()
+                    ? payment_method.trim().toLowerCase()
                     : 'cash';
+            if (!allowedPaymentMethods.includes(paymentMethod)) {
+                return res.status(400).json({
+                    success: false,
+                    message: 'Unsupported payment method.',
+                    allowedPaymentMethods,
+                });
+            }
 
             const insertResult =
                 await pool.query(
@@ -2322,233 +2331,7 @@ router.get(
     }
 );
 
-/*
-|--------------------------------------------------------------------------
-| PAY RIDE  (passenger pays → driver is notified + wallet is credited)
-|--------------------------------------------------------------------------
-*/
-
-router.post(
-    '/rides/:rideId/pay',
-    verifyFirebaseToken,
-    async (
-        req: AuthenticatedRequest,
-        res: Response
-    ) => {
-        const client = await pool.connect();
-
-        try {
-            const rideId = Number(req.params.rideId);
-
-            if (!Number.isInteger(rideId) || rideId <= 0) {
-                return res.status(400).json({
-                    success: false,
-                    message: 'Invalid ride ID.',
-                });
-            }
-
-            const uid = getAuthenticatedUid(req);
-            if (!uid) {
-                return res.status(401).json({
-                    success: false,
-                    message: 'Unauthenticated.',
-                });
-            }
-
-            const paymentMethod =
-                typeof req.body?.paymentMethod === 'string' &&
-                    req.body.paymentMethod.trim()
-                    ? req.body.paymentMethod.trim()
-                    : 'cash';
-
-            await client.query('BEGIN');
-
-            const rideResult = await client.query(
-                `
-                SELECT
-                    r.id,
-                    r.passenger_id,
-                    r.driver_id,
-                    r.fare,
-                    r.payment_status,
-                    r.pickup_address,
-                    r.destination_address,
-                    p.firebase_uid AS passenger_firebase_uid,
-                    p.full_name    AS passenger_name
-                FROM public.rides r
-                LEFT JOIN public.passengers p
-                    ON p.id = r.passenger_id
-                WHERE r.id = $1::integer
-                LIMIT 1
-                FOR UPDATE OF r
-                `,
-                [rideId]
-            );
-
-            if (rideResult.rows.length === 0) {
-                await client.query('ROLLBACK');
-                return res.status(404).json({
-                    success: false,
-                    message: 'Ride not found.',
-                });
-            }
-
-            const ride = rideResult.rows[0];
-
-            if (ride.passenger_firebase_uid !== uid) {
-                await client.query('ROLLBACK');
-                return res.status(403).json({
-                    success: false,
-                    message:
-                        'You are not authorized to pay for this ride.',
-                });
-            }
-
-            if (ride.payment_status === 'paid') {
-                await client.query('ROLLBACK');
-                return res.status(200).json({
-                    success: true,
-                    alreadyPaid: true,
-                    message: 'Ride already paid.',
-                });
-            }
-
-            const fare = Number(ride.fare) || 0;
-            const commission = Math.min(2.0, fare);
-            const driverEarnings = Math.max(0, fare - commission);
-
-            await client.query(
-                `
-                UPDATE public.rides
-                SET
-                    payment_status     = 'paid',
-                    payment_method     = $1::varchar,
-                    driver_earnings    = $2::numeric,
-                    tegaara_commission = $3::numeric
-                WHERE id = $4::integer
-                `,
-                [paymentMethod, driverEarnings, commission, rideId]
-            );
-
-            const driverFirebaseUid: string | null = ride.driver_id;
-            let newDriverBalance: number | null = null;
-
-            if (driverFirebaseUid) {
-                const driverResult = await client.query(
-                    `
-                    SELECT id
-                    FROM public.drivers
-                    WHERE uid = $1::text
-                    LIMIT 1
-                    `,
-                    [driverFirebaseUid]
-                );
-
-                const driverNumericId = driverResult.rows[0]?.id;
-
-                if (driverNumericId) {
-                    const walletUpdate = await client.query(
-                        `
-                        UPDATE public.driver_wallets
-                        SET
-                            balance    = balance + $1::numeric,
-                            updated_at = NOW()
-                        WHERE driver_id = $2
-                        RETURNING balance
-                        `,
-                        [driverEarnings, driverNumericId]
-                    );
-
-                    if (walletUpdate.rows[0]?.balance != null) {
-                        newDriverBalance = Number(
-                            walletUpdate.rows[0].balance
-                        );
-                    }
-                }
-            }
-
-            await client.query('COMMIT');
-
-            console.log(
-                `💵 Ride ${rideId} paid. fare=${fare} ` +
-                `driverEarnings=${driverEarnings} commission=${commission}`
-            );
-
-            if (driverFirebaseUid) {
-                try {
-                    const tokenResult = await pool.query(
-                        `
-                        SELECT token
-                        FROM public.fcm_tokens
-                        WHERE user_id = $1::text
-                        ORDER BY updated_at DESC NULLS LAST
-                        LIMIT 1
-                        `,
-                        [driverFirebaseUid]
-                    );
-
-                    const driverToken = tokenResult.rows[0]?.token;
-
-                    if (driverToken) {
-                        await sendFcmNotification(
-                            driverToken,
-                            'Payment Received',
-                            `You earned GH₵${driverEarnings.toFixed(2)} for ride #${rideId}.`,
-                            {
-                                role: 'driver',
-                                notificationType: 'payment_received',
-                                targetScreen: 'driver_wallet',
-                                status: 'paid',
-                                rideId: String(rideId),
-                                amount: driverEarnings.toFixed(2),
-                                fare: fare.toFixed(2),
-                                commission: commission.toFixed(2),
-                                paymentMethod,
-                                newBalance:
-                                    newDriverBalance != null
-                                        ? newDriverBalance.toFixed(2)
-                                        : '',
-                                passengerName:
-                                    ride.passenger_name || '',
-                                pickupAddress:
-                                    ride.pickup_address || '',
-                                destinationAddress:
-                                    ride.destination_address || '',
-                            }
-                        );
-                    }
-                } catch (notificationError) {
-                    console.error(
-                        '❌ Driver payment notification failed:',
-                        notificationError
-                    );
-                }
-            }
-
-            return res.status(200).json({
-                success: true,
-                rideId,
-                paymentStatus: 'paid',
-                driverEarnings,
-                tegaaraCommission: commission,
-                message: 'Payment processed successfully.',
-            });
-        } catch (error) {
-            try {
-                await client.query('ROLLBACK');
-            } catch (_) { }
-
-            console.error('❌ Pay ride error:', error);
-
-            return res.status(500).json({
-                success: false,
-                message: 'Server error while processing payment.',
-            });
-        } finally {
-            client.release();
-        }
-    }
-);
+/* Ride payment endpoints are implemented in ridePaymentRoutes.ts. */
 
 /*
 |--------------------------------------------------------------------------
