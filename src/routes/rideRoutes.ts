@@ -148,7 +148,10 @@ function mapRideRow(row: any) {
     if (!row) return null;
 
     return {
-        id: row.id,
+        // Keep all supported ID spellings aligned to public.rides.id.
+        id: Number(row.id),
+        rideId: Number(row.id),
+        ride_id: Number(row.id),
         passengerId: row.passenger_id,
         driverId: row.driver_id,
         status: row.status,
@@ -175,6 +178,14 @@ function mapRideRow(row: any) {
                 : null,
         pickupAddress: row.pickup_address ?? null,
         destinationAddress: row.destination_address ?? null,
+        pickupLat: row.pickup_lat !== null && row.pickup_lat !== undefined
+            ? Number(row.pickup_lat) : null,
+        pickupLng: row.pickup_lng !== null && row.pickup_lng !== undefined
+            ? Number(row.pickup_lng) : null,
+        destLat: row.destination_lat !== null && row.destination_lat !== undefined
+            ? Number(row.destination_lat) : null,
+        destLng: row.destination_lng !== null && row.destination_lng !== undefined
+            ? Number(row.destination_lng) : null,
         pickup:
             row.pickup_lat !== null && row.pickup_lng !== null
                 ? { lat: Number(row.pickup_lat), lng: Number(row.pickup_lng) }
@@ -1172,6 +1183,158 @@ router.post(
                 error: dbError.message ?? 'Unknown database error',
                 detail: dbError.detail ?? null,
                 hint: dbError.hint ?? null,
+            });
+        }
+    }
+);
+
+/* =========================================================================
+ * =========================  GET PENDING RIDES  ===========================
+ * =========================================================================
+ * Returns requested rides visible to the authenticated driver. Broadcast
+ * rides (driver_id NULL) are visible to all eligible drivers; directed rides
+ * are visible only to the selected driver's database ID.
+ */
+router.get(
+    '/rides/pending',
+    verifyFirebaseToken,
+    async (req: AuthenticatedRequest, res: Response) => {
+        try {
+            const uid = getAuthenticatedUid(req);
+            if (!uid) {
+                return res.status(401).json({
+                    success: false,
+                    message: 'Unauthenticated.',
+                });
+            }
+
+            const requestedLat = toNumber(req.query.lat, null);
+            const requestedLng = toNumber(req.query.lng, null);
+            const radiusValue = toNumber(req.query.radiusKm, 10) ?? 10;
+            const radiusKm = Math.min(Math.max(radiusValue, 1), 100);
+
+            if (
+                (requestedLat !== null && (requestedLat < -90 || requestedLat > 90)) ||
+                (requestedLng !== null && (requestedLng < -180 || requestedLng > 180))
+            ) {
+                return res.status(400).json({
+                    success: false,
+                    message: 'Invalid driver coordinates.',
+                });
+            }
+
+            const result = await pool.query(
+                `
+                SELECT
+                    r.id,
+                    r.id AS ride_id,
+                    r.passenger_id,
+                    r.driver_id,
+                    r.status,
+                    r.ride_type,
+                    r.payment_method,
+                    r.payment_status,
+                    r.distance,
+                    r.duration,
+                    r.fare,
+                    r.driver_earnings,
+                    r.tegaara_commission,
+                    r.pickup_address,
+                    r.destination_address,
+                    r.requested_at,
+                    ST_Y(r.pickup::geometry) AS pickup_lat,
+                    ST_X(r.pickup::geometry) AS pickup_lng,
+                    ST_Y(r.destination::geometry) AS destination_lat,
+                    ST_X(r.destination::geometry) AS destination_lng,
+                    p.full_name AS passenger_name,
+                    p.profile_photo_url AS passenger_photo_url,
+                    5::numeric AS passenger_rating,
+                    0::integer AS passenger_rides,
+                    CASE
+                        WHEN COALESCE($2::double precision, d.current_longitude::double precision) IS NOT NULL
+                         AND COALESCE($3::double precision, d.current_latitude::double precision) IS NOT NULL
+                         AND r.pickup IS NOT NULL
+                        THEN ST_Distance(
+                            r.pickup::geography,
+                            ST_SetSRID(
+                                ST_MakePoint(
+                                    COALESCE($2::double precision, d.current_longitude::double precision),
+                                    COALESCE($3::double precision, d.current_latitude::double precision)
+                                ), 4326
+                            )::geography
+                        ) / 1000.0
+                        ELSE NULL
+                    END AS distance_to_pickup_km
+                FROM public.drivers d
+                INNER JOIN public.rides r
+                    ON r.status = 'requested'
+                   AND (r.driver_id IS NULL OR r.driver_id = d.id::text)
+                LEFT JOIN public.passengers p ON p.id = r.passenger_id
+                WHERE d.uid = $1::text
+                  AND d.status = 'approved'
+                  AND d.is_online = true
+                  AND (
+                    COALESCE($2::double precision, d.current_longitude::double precision) IS NULL
+                    OR COALESCE($3::double precision, d.current_latitude::double precision) IS NULL
+                    OR r.pickup IS NULL
+                    OR ST_Distance(
+                        r.pickup::geography,
+                        ST_SetSRID(
+                            ST_MakePoint(
+                                COALESCE($2::double precision, d.current_longitude::double precision),
+                                COALESCE($3::double precision, d.current_latitude::double precision)
+                            ), 4326
+                        )::geography
+                    ) <= ($4::double precision * 1000.0)
+                  )
+                ORDER BY distance_to_pickup_km ASC NULLS LAST, r.requested_at DESC
+                LIMIT 100
+                `,
+                [uid, requestedLng, requestedLat, radiusKm]
+            );
+
+            const rides = result.rows.map((row: any) => ({
+                id: Number(row.id),
+                rideId: Number(row.id),
+                ride_id: Number(row.id),
+                passengerId: row.passenger_id,
+                passenger_id: row.passenger_id,
+                driverId: row.driver_id,
+                driver_id: row.driver_id,
+                pickupAddress: row.pickup_address ?? '',
+                pickup_address: row.pickup_address ?? '',
+                destinationAddress: row.destination_address ?? '',
+                destination_address: row.destination_address ?? '',
+                pickupLat: row.pickup_lat === null ? null : Number(row.pickup_lat),
+                pickupLng: row.pickup_lng === null ? null : Number(row.pickup_lng),
+                destLat: row.destination_lat === null ? null : Number(row.destination_lat),
+                destLng: row.destination_lng === null ? null : Number(row.destination_lng),
+                distanceKm: row.distance === null ? 0 : Number(row.distance),
+                distance: row.distance === null ? 0 : Number(row.distance),
+                durationMin: row.duration === null ? 0 : Number(row.duration),
+                duration: row.duration === null ? 0 : Number(row.duration),
+                fare: row.fare === null ? 0 : Number(row.fare),
+                driverEarnings: row.driver_earnings === null ? null : Number(row.driver_earnings),
+                tegaaraCommission: row.tegaara_commission === null ? null : Number(row.tegaara_commission),
+                paymentMethod: row.payment_method ?? 'cash',
+                paymentStatus: row.payment_status ?? 'pending',
+                status: row.status,
+                rideType: row.ride_type ?? 'standard',
+                requestedAt: row.requested_at,
+                passengerName: row.passenger_name ?? 'Passenger',
+                passengerPhotoUrl: row.passenger_photo_url ?? null,
+                passengerRating: Number(row.passenger_rating ?? 5),
+                passengerRides: Number(row.passenger_rides ?? 0),
+                distanceToPickupKm: row.distance_to_pickup_km === null
+                    ? 0 : Number(row.distance_to_pickup_km),
+            }));
+
+            return res.status(200).json({ success: true, rides });
+        } catch (error) {
+            console.error('❌ GET /rides/pending error:', error);
+            return res.status(500).json({
+                success: false,
+                message: 'Failed to fetch pending rides.',
             });
         }
     }
