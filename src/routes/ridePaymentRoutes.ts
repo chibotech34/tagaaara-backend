@@ -110,7 +110,7 @@ function sendRideError(
       return res.status(409).json({
         success: false,
         code: 'RIDE_NOT_COMPLETED',
-        message: "This payment cannot be processed in the ride's current state.",
+        message: 'Payment is available after ride completion.',
       });
 
     default:
@@ -155,8 +155,7 @@ async function loadOwnedRide(
     return { error: 'FORBIDDEN' };
   }
 
-  // All electronic payments are collected only after the ride is completed.
-  if (String(ride.status) !== 'completed') {
+  if (ride.status !== 'completed') {
     return { error: 'RIDE_NOT_COMPLETED' };
   }
 
@@ -214,11 +213,6 @@ router.post(
 
       const ride = owned.ride;
 
-      if (ride.status !== 'completed') {
-        await client.query('ROLLBACK');
-        return sendRideError(res, 'RIDE_NOT_COMPLETED');
-      }
-
       if (ride.payment_status === 'paid') {
         await client.query('COMMIT');
 
@@ -263,9 +257,7 @@ router.post(
       await client.query(
         `UPDATE public.rides
             SET payment_status = 'paid',
-                paid_at = NOW(),
-                driver_earnings = COALESCE(driver_earnings, ROUND(fare * 0.85, 2)),
-                tegaara_commission = COALESCE(tegaara_commission, ROUND(fare * 0.15, 2))
+                paid_at = NOW()
           WHERE id = $1`,
         [id],
       );
@@ -297,7 +289,7 @@ router.post(
  *
  * POST /rides/:rideId/payment/initialize
  *
- * Available only after ride completion. Supports:
+ * Supports:
  * - MTN MoMo
  * - Telecel Cash
  * - AirtelTigo Money
@@ -361,38 +353,6 @@ router.post(
           success: true,
           alreadyPaid: true,
           paymentStatus: 'paid',
-        });
-      }
-
-      if (String(ride.status) !== 'completed') {
-        await client.query('ROLLBACK');
-        return sendRideError(res, 'RIDE_NOT_COMPLETED');
-      }
-
-      // Reuse an existing pending reference instead of creating duplicate
-      // provider charges when the passenger taps Pay more than once.
-      const existingPayment = await client.query(
-        `SELECT reference, channel, payment_method, amount, status, provider_response
-           FROM public.ride_payment_transactions
-          WHERE ride_id = $1 AND status IN ('pending', 'processing')
-          ORDER BY id DESC
-          LIMIT 1`,
-        [id],
-      );
-
-      if (existingPayment.rowCount) {
-        const pending = existingPayment.rows[0];
-        await client.query('COMMIT');
-        return res.json({
-          success: true,
-          existingPayment: true,
-          reference: pending.reference,
-          paymentMethod: pending.payment_method,
-          amount: Number(pending.amount),
-          status: pending.provider_response?.providerStatus || 'pending',
-          paymentStatus: 'pending',
-          displayText: pending.provider_response?.displayText ||
-            'A payment request already exists. Approve the prompt on your phone and check its status.',
         });
       }
 
@@ -803,13 +763,12 @@ router.post(
         });
       }
 
-      if (String(row.status) !== 'completed') {
+      if (row.status !== 'completed') {
         await client.query('ROLLBACK');
 
         return res.status(409).json({
           success: false,
-          code: 'RIDE_NOT_PAYABLE',
-          message: 'This ride cannot be paid in its current state.',
+          message: 'Ride is not completed.',
         });
       }
 
@@ -850,17 +809,13 @@ router.post(
         Math.round(expectedAmount * 100);
 
       if (!valid) {
-        const providerFailed = verified.status === 'failed' ||
-          verified.status === 'abandoned';
-
         await client.query(
           `UPDATE public.ride_payment_transactions
-              SET status = $1,
-                  provider_response = $2::jsonb,
+              SET status = 'pending',
+                  provider_response = $1::jsonb,
                   updated_at = NOW()
-            WHERE id = $3`,
+            WHERE id = $2`,
           [
-            providerFailed ? 'failed' : 'pending',
             JSON.stringify(verified.raw),
             row.tx_id,
           ],
@@ -870,11 +825,10 @@ router.post(
 
         return res.status(402).json({
           success: false,
-          paymentStatus: providerFailed ? 'failed' : 'pending',
-          code: providerFailed ? 'PAYMENT_FAILED' : 'PAYMENT_NOT_CONFIRMED',
-          message: providerFailed
-            ? 'The payment was not approved. Please try again or choose another payment method.'
-            : 'Paystack has not confirmed the exact ride payment amount yet.',
+          paymentStatus: 'pending',
+          code: 'PAYMENT_NOT_CONFIRMED',
+          message:
+            'Paystack has not confirmed the exact ride payment amount.',
         });
       }
 
@@ -895,9 +849,7 @@ router.post(
       await client.query(
         `UPDATE public.rides
             SET payment_status = 'paid',
-                paid_at = NOW(),
-                driver_earnings = COALESCE(driver_earnings, ROUND(fare * 0.85, 2)),
-                tegaara_commission = COALESCE(tegaara_commission, ROUND(fare * 0.15, 2))
+                paid_at = NOW()
           WHERE id = $1`,
         [id],
       );
