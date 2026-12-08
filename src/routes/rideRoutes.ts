@@ -2,6 +2,11 @@ import { Router, Response } from 'express';
 import pool from '../config/database';
 import { firebaseMessaging } from '../config/firebase';
 import {
+    generateReference,
+    initializeMobileMoneyCharge,
+    type PaystackProvider,
+} from '../services/paystackService';
+import {
     verifyFirebaseToken,
     AuthenticatedRequest,
 } from '../middleware/firebaseAdmin';
@@ -1006,6 +1011,28 @@ router.post(
                 });
             }
 
+            const outstandingPayment = await pool.query(
+                `SELECT id, fare, payment_method
+                   FROM public.rides
+                  WHERE passenger_id = $1::integer
+                    AND status = 'completed'
+                    AND payment_status <> 'paid'
+                    AND payment_method IN ('mtn_momo', 'telecel_cash', 'airteltigo_money')
+                  ORDER BY completed_at DESC NULLS LAST
+                  LIMIT 1`,
+                [passenger.id]
+            );
+
+            if ((outstandingPayment.rowCount ?? 0) > 0) {
+                return res.status(402).json({
+                    success: false,
+                    code: 'OUTSTANDING_RIDE_PAYMENT',
+                    message: 'Please settle your previous completed ride payment before requesting another ride.',
+                    rideId: outstandingPayment.rows[0].id,
+                    amount: Number(outstandingPayment.rows[0].fare),
+                });
+            }
+
             const rideDistance = toNumber(distance, 0) ?? 0;
             const rideDuration = Math.round(toNumber(duration, 0) ?? 0);
             const rideFare = toNumber(fare, 0) ?? 0;
@@ -1142,6 +1169,8 @@ router.post(
                 ride_type: rideType,
             };
 
+            // Driver matching is independent of payment method. Mobile Money
+            // and card are collected only after the ride is completed.
             if (requestedDriverId !== null) {
                 await notifySpecificDriver(
                     requestedDriverId,
@@ -1171,10 +1200,11 @@ router.post(
                     },
                 },
                 directedDriverId: requestedDriverId,
-                message:
-                    requestedDriverId !== null
-                        ? 'Ride request sent to your selected driver.'
-                        : 'Ride request created successfully.',
+                paymentRequired: false,
+                rideStatus: 'requested',
+                message: requestedDriverId !== null
+                    ? 'Ride request sent to your selected driver.'
+                    : 'Ride request created successfully.',
             });
         } catch (error: unknown) {
             console.error('❌ RIDE CREATION ERROR:', error);
@@ -1965,8 +1995,8 @@ router.post(
 /* =========================================================================
  * ========================  COMPLETE RIDE  ================================
  * =========================================================================
- * Marks the ride completed, sets completed_at, computes earnings if
- * not already set, and restores driver availability.
+ * Marks the ride completed and restores driver availability. Cash earnings
+ * are calculated immediately; electronic earnings wait for verified payment.
  */
 router.post(
     '/rides/:id/complete',
@@ -2018,22 +2048,24 @@ router.post(
                             WHEN payment_method = 'cash' THEN NOW()
                             ELSE paid_at
                         END,
-                    driver_earnings = COALESCE(
-                        driver_earnings,
-                        CASE
-                            WHEN fare IS NOT NULL
+                    driver_earnings = CASE
+                        WHEN payment_method = 'cash' THEN COALESCE(
+                            driver_earnings,
+                            CASE WHEN fare IS NOT NULL
                                 THEN ROUND(fare * (1 - $3::numeric), 2)
-                            ELSE NULL
-                        END
-                    ),
-                    tegaara_commission = COALESCE(
-                        tegaara_commission,
-                        CASE
-                            WHEN fare IS NOT NULL
+                                ELSE NULL END
+                        )
+                        ELSE driver_earnings
+                    END,
+                    tegaara_commission = CASE
+                        WHEN payment_method = 'cash' THEN COALESCE(
+                            tegaara_commission,
+                            CASE WHEN fare IS NOT NULL
                                 THEN ROUND(fare * $3::numeric, 2)
-                            ELSE NULL
-                        END
-                    )
+                                ELSE NULL END
+                        )
+                        ELSE tegaara_commission
+                    END
                 WHERE id = $1::integer
                   AND status = 'started'
                   AND driver_id = $2::text
@@ -2056,6 +2088,139 @@ router.post(
             }
 
             const ride = updateResult.rows[0];
+
+            // Start the Mobile Money authorization request only now that the
+            // driver has completed the ride. The passenger approves it through
+            // the network's secure prompt; Tegaara never collects the MoMo PIN.
+            const momoProviders: Record<string, PaystackProvider> = {
+                mtn_momo: 'mtn',
+                telecel_cash: 'vod',
+                airteltigo_money: 'atl',
+            };
+            const provider = momoProviders[String(ride.payment_method || '')];
+
+            if (provider) {
+                const paymentClient = await pool.connect();
+                let newPayment: {
+                    reference: string;
+                    transactionId: number;
+                    email: string;
+                    phone: string;
+                    passengerUid: string;
+                    amount: number;
+                } | null = null;
+
+                try {
+                    await paymentClient.query('BEGIN');
+                    // Serialize this setup against the passenger's initialize
+                    // endpoint, which also locks the same ride row.
+                    const lockedRideResult = await paymentClient.query(
+                        `SELECT r.id, r.passenger_id, r.fare, r.payment_method,
+                                p.firebase_uid, p.email, p.phone
+                           FROM public.rides r
+                           JOIN public.passengers p ON p.id = r.passenger_id
+                          WHERE r.id = $1::integer
+                          FOR UPDATE OF r`,
+                        [ride.id]
+                    );
+                    const lockedRide = lockedRideResult.rows[0];
+                    const existing = await paymentClient.query(
+                        `SELECT id
+                           FROM public.ride_payment_transactions
+                          WHERE ride_id = $1
+                            AND status IN ('pending', 'processing')
+                          ORDER BY id DESC
+                          LIMIT 1`,
+                        [ride.id]
+                    );
+
+                    if (lockedRide && !existing.rowCount) {
+                        const email = String(lockedRide.email || '').trim();
+                        const phone = String(lockedRide.phone || '').trim();
+                        const passengerUid = String(lockedRide.firebase_uid || '').trim();
+                        const amount = Number(lockedRide.fare);
+
+                        if (email && phone && passengerUid && Number.isFinite(amount) && amount > 0) {
+                            const reference = generateReference('ride', passengerUid);
+                            const txResult = await paymentClient.query(
+                                `INSERT INTO public.ride_payment_transactions
+                                    (ride_id, passenger_id, reference, channel,
+                                     payment_method, amount, status, provider_response)
+                                 VALUES ($1, $2, $3, 'mobile_money', $4, $5,
+                                         'pending', '{}'::jsonb)
+                                 RETURNING id`,
+                                [lockedRide.id, lockedRide.passenger_id, reference,
+                                lockedRide.payment_method, amount]
+                            );
+                            newPayment = {
+                                reference,
+                                transactionId: Number(txResult.rows[0].id),
+                                email,
+                                phone,
+                                passengerUid,
+                                amount,
+                            };
+                        }
+                    }
+                    await paymentClient.query('COMMIT');
+                } catch (paymentSetupError) {
+                    await paymentClient.query('ROLLBACK').catch(() => { });
+                    console.error('Could not prepare post-ride Mobile Money payment:', paymentSetupError);
+                } finally {
+                    paymentClient.release();
+                }
+
+                if (newPayment) {
+                    try {
+                        const charge = await initializeMobileMoneyCharge({
+                            email: newPayment.email,
+                            amountGHS: newPayment.amount,
+                            phone: newPayment.phone,
+                            provider,
+                            reference: newPayment.reference,
+                            metadata: {
+                                purpose: 'ride_payment',
+                                ride_id: ride.id,
+                                passenger_uid: newPayment.passengerUid,
+                            },
+                        });
+
+                        await pool.query(
+                            `UPDATE public.ride_payment_transactions
+                                SET provider_response = $1::jsonb,
+                                    updated_at = NOW()
+                              WHERE id = $2`,
+                            [JSON.stringify({
+                                providerStatus: charge.status,
+                                displayText: charge.displayText,
+                                raw: charge.raw,
+                            }), newPayment.transactionId]
+                        );
+                    } catch (chargeError: any) {
+                        // If Paystack returned a definite rejection, mark this
+                        // attempt failed so the passenger can safely retry. For
+                        // a timeout with no provider response, keep it pending
+                        // to avoid accidentally creating a duplicate charge.
+                        const definitelyRejected = Boolean(chargeError?.response?.data);
+                        await pool.query(
+                            `UPDATE public.ride_payment_transactions
+                                SET status = CASE WHEN $1 THEN 'failed' ELSE status END,
+                                    provider_response = $2::jsonb,
+                                    updated_at = NOW()
+                              WHERE id = $3`,
+                            [
+                                definitelyRejected,
+                                JSON.stringify({
+                                    initializationError: chargeError?.response?.data ||
+                                        chargeError?.message || 'Provider initialization failed',
+                                }),
+                                newPayment.transactionId,
+                            ]
+                        );
+                        console.error('Mobile Money prompt initialization failed after ride completion:', chargeError?.response?.data || chargeError?.message || chargeError);
+                    }
+                }
+            }
 
             await restoreDriverAvailability(
                 { query: pool.query.bind(pool) },
