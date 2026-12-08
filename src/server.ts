@@ -1,3 +1,4 @@
+
 import dotenv from 'dotenv';
 
 dotenv.config();
@@ -10,8 +11,8 @@ import express, {
 
 import cors from 'cors';
 
-import path from 'path';   // ⭐ CHANGED
-import fs from 'fs';       // ⭐ CHANGED
+import path from 'path';
+import fs from 'fs';
 
 import pool from './config/database';
 
@@ -28,6 +29,10 @@ import passengerWalletRoutes from './routes/passengerWalletRoutes';
 import driverRoutes from './routes/driverRoutes';
 import driverWalletRoutes from './routes/driverWalletRoutes';
 import driverSubscriptionRoutes from './routes/driverSubscriptionRoutes';
+
+// RIDE PAYMENT ROUTES
+import ridePaymentRoutes from './routes/ridePaymentRoutes';
+
 import rideRoutes from './routes/rideRoutes';
 import mapRoutes from './routes/mapRoutes';
 import notificationRoutes from './routes/notificationRoutes';
@@ -233,6 +238,20 @@ pool.query('SELECT NOW()')
 
 /*
 |--------------------------------------------------------------------------
+| RIDE PAYMENT ROUTES
+|--------------------------------------------------------------------------
+| Mobile Money initialization, OTP submission and payment verification.
+|
+| The payment router must be registered so Flutter can reach:
+|
+| POST /api/rides/:rideId/payment/initialize
+|
+*/
+
+app.use('/api', ridePaymentRoutes);
+
+/*
+|--------------------------------------------------------------------------
 | RIDE ROUTES
 |--------------------------------------------------------------------------
 */
@@ -241,7 +260,7 @@ app.use('/api', rideRoutes);
 
 /*
 |--------------------------------------------------------------------------
-| Passenger Wallet Routes  (Paystack + wallet ledger)
+| Passenger Wallet Routes (Paystack + wallet ledger)
 |--------------------------------------------------------------------------
 */
 
@@ -484,36 +503,18 @@ app.post(
 |--------------------------------------------------------------------------
 | ADMIN AUTHENTICATION
 |--------------------------------------------------------------------------
-| ⭐ CHANGED (2024): adminAuth is NO LONGER mounted on the /api catch-all
-| prefix. It is scoped only to genuine admin-only route groups.
+| adminAuth is NOT mounted on the /api catch-all prefix.
 |
-| Rationale:
-|   Previously, `app.use('/api', adminAuth)` forced every request that
-|   did not match a route above it to be evaluated as an admin request.
-|   Passenger wallet creation (POST /api/passengers/wallet) was therefore
-|   rejected with 403 { code: "ADMIN_NOT_FOUND" } because the caller had
-|   no row in public.admins.
+| It is scoped only to genuine admin-only route groups.
 |
-| Now each admin-only route group is explicitly protected:
-|   • /api/admin/*      (public bootstrap routes above are excluded)
-|   • /api/stats
-|   • /api/finance
-|   • /api/settings
-|   • /api/rickshaws
-|
-| Everything else (passengers, drivers, rides, notifications, maps, …)
-| is handled by its own router BEFORE this point and never reaches
-| adminAuth. If a passenger/driver route is ever missing, the request
-| falls through to the JSON 404 handler instead of being misclassified
-| as an admin call.
+| Passenger, driver, ride, wallet, notification and map routes
+| are handled by their respective routers.
 */
 
-// Protect the remaining /api/admin/* routes (public bootstrap routes
-// /api/admin/exists and /api/admin/create are already registered above
-// and are therefore not affected by this mount).
+// Protect the remaining /api/admin/* routes.
 app.use('/api/admin', adminAuth);
 
-// Protect a small allow-list of admin-only top-level resources.
+// Protect admin-only top-level resources.
 app.use('/api/stats', adminAuth);
 app.use('/api/finance', adminAuth);
 app.use('/api/settings', adminAuth);
@@ -557,7 +558,7 @@ app.get(
 
 /*
 |--------------------------------------------------------------------------
-| Dashboard Statistics  (extended)
+| Dashboard Statistics
 |--------------------------------------------------------------------------
 */
 
@@ -573,7 +574,7 @@ app.get(
                 const r = await pool.query(sql, params);
                 return Number(r.rows[0]?.v ?? 0);
             } catch (err) {
-                console.warn(`⚠️  Stats sub-query failed [${label}]:`, err);
+                console.warn(`⚠️ Stats sub-query failed [${label}]:`, err);
                 return 0;
             }
         };
@@ -690,7 +691,7 @@ app.get(
                 `);
             } catch (innerErr) {
                 console.warn(
-                    '⚠️  drivers rideCount sub-query failed, falling back to 0:',
+                    '⚠️ drivers rideCount sub-query failed, falling back to 0:',
                     innerErr,
                 );
                 result = await pool.query(`
@@ -720,7 +721,7 @@ app.get(
 
 /*
 |--------------------------------------------------------------------------
-| Admin Passengers  (list)
+| Admin Passengers
 |--------------------------------------------------------------------------
 */
 
@@ -819,7 +820,7 @@ app.get(
 
 /*
 |--------------------------------------------------------------------------
-| Finance  (transaction ledger)
+| Finance
 |--------------------------------------------------------------------------
 */
 
@@ -911,7 +912,7 @@ app.get(
 
 /*
 |--------------------------------------------------------------------------
-| Settings  (system configuration)
+| Settings
 |--------------------------------------------------------------------------
 */
 
@@ -950,7 +951,7 @@ app.get(
             });
         } catch (err) {
             console.warn(
-                '⚠️  public.system_settings unavailable, using defaults:',
+                '⚠️ public.system_settings unavailable, using defaults:',
                 (err as any)?.message ?? err,
             );
 
@@ -1432,7 +1433,7 @@ app.get(
 |--------------------------------------------------------------------------
 | 404 (API only)
 |--------------------------------------------------------------------------
-| ⭐ CHANGED: non-API requests fall through to the SPA fallback below.
+| Non-API requests fall through to the SPA fallback below.
 */
 
 app.use((req: Request, res: Response, next: NextFunction) => {
@@ -1449,7 +1450,6 @@ app.use((req: Request, res: Response, next: NextFunction) => {
 |--------------------------------------------------------------------------
 | Serve Frontend (Vite build output → backend/public)
 |--------------------------------------------------------------------------
-| ⭐ NEW: serves the React SPA from the same Express server.
 */
 
 const clientDist = path.resolve(__dirname, '../public');
@@ -1457,7 +1457,7 @@ const clientDist = path.resolve(__dirname, '../public');
 if (fs.existsSync(clientDist)) {
     console.log(`📦 Serving frontend from ${clientDist}`);
 
-    // 1) Static assets (Vite emits hashed filenames → safe to cache).
+    // Static assets.
     app.use(
         express.static(clientDist, {
             index: false,
@@ -1471,13 +1471,12 @@ if (fs.existsSync(clientDist)) {
         }),
     );
 
-    // 2) SPA fallback — any GET/HEAD without an extension renders index.html
+    // SPA fallback.
     app.use((req: Request, res: Response, next: NextFunction) => {
         if (req.method !== 'GET' && req.method !== 'HEAD') {
             return next();
         }
         if (path.extname(req.path)) {
-            // Missing asset → let it fall through to the JSON 404 below.
             return next();
         }
         return res.sendFile(path.join(clientDist, 'index.html'));
@@ -1491,7 +1490,7 @@ if (fs.existsSync(clientDist)) {
 
 /*
 |--------------------------------------------------------------------------
-| Final 404 (non-API only: e.g. POST /, or missing assets)
+| Final 404
 |--------------------------------------------------------------------------
 */
 
