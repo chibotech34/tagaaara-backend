@@ -2,6 +2,11 @@ import { Router, Response } from 'express';
 import pool from '../config/database';
 import { firebaseMessaging } from '../config/firebase';
 import {
+    generateReference,
+    initializeMobileMoneyCharge,
+    type PaystackProvider,
+} from '../services/paystackService';
+import {
     verifyFirebaseToken,
     AuthenticatedRequest,
 } from '../middleware/firebaseAdmin';
@@ -13,9 +18,10 @@ const router = Router();
 | Constants
 |--------------------------------------------------------------------------
 |
-| Commission rate used only as a fallback when driver_earnings /
-| tegaara_commission are still NULL on ride completion. Replace with
-| your real settlement pipeline if it is handled by wallet routes.
+| The DB triggers enforce_flat_commission() and settle_paid_ride() currently
+| hard-code 0.10. This constant only matters when those triggers do NOT run
+| (e.g. fare was written by a code path that bypassed them). Keep it aligned
+| with the DB rate to avoid inconsistent commission rows.
 |
 */
 const DEFAULT_COMMISSION_RATE = 0.15;
@@ -24,6 +30,18 @@ const DEFAULT_COMMISSION_RATE = 0.15;
 |--------------------------------------------------------------------------
 | Types
 |--------------------------------------------------------------------------
+|
+| ID CONVENTION
+| -------------
+| rides.passenger_id  → numeric passengers.id        (integer)
+| rides.driver_id     → Firebase UID                 (varchar)
+|
+| Every write/read/compare against rides.driver_id must use the driver's
+| Firebase UID.  Every write/read/compare against rides.passenger_id must
+| use the passenger's numeric PK.  The triggers in tegaara_backup.sql
+| (e.g. charge_driver_commission: "SELECT id FROM drivers WHERE uid =
+| NEW.driver_id") depend on this convention.
+|
 */
 
 interface LocationPoint {
@@ -35,7 +53,8 @@ type ActorRole = 'passenger' | 'driver';
 
 interface Actor {
     role: ActorRole;
-    id: number;
+    id: number;     // numeric PK
+    uid: string;    // Firebase UID
     fullName: string;
 }
 
@@ -53,38 +72,37 @@ function getAuthenticatedUid(req: AuthenticatedRequest): string | null {
     return uid.trim();
 }
 
-/**
- * Resolves the Firebase UID to a passenger OR driver row (driver wins
- * if the UID somehow exists in both tables — should never happen in
- * practice, but this prevents ambiguity).
- */
 async function resolveActor(uid: string): Promise<Actor | null> {
     const [driverResult, passengerResult] = await Promise.all([
         pool.query(
-            `SELECT id, full_name FROM public.drivers
+            `SELECT id, uid, full_name FROM public.drivers
              WHERE uid = $1::text LIMIT 1`,
             [uid]
         ),
         pool.query(
-            `SELECT id, full_name FROM public.passengers
+            `SELECT id, firebase_uid, full_name FROM public.passengers
              WHERE firebase_uid = $1::text LIMIT 1`,
             [uid]
         ),
     ]);
 
     if (driverResult.rows.length > 0) {
+        const row = driverResult.rows[0];
         return {
             role: 'driver',
-            id: Number(driverResult.rows[0].id),
-            fullName: driverResult.rows[0].full_name || 'Driver',
+            id: Number(row.id),
+            uid: String(row.uid),
+            fullName: row.full_name || 'Driver',
         };
     }
 
     if (passengerResult.rows.length > 0) {
+        const row = passengerResult.rows[0];
         return {
             role: 'passenger',
-            id: Number(passengerResult.rows[0].id),
-            fullName: passengerResult.rows[0].full_name || 'Passenger',
+            id: Number(row.id),
+            uid: String(row.firebase_uid),
+            fullName: row.full_name || 'Passenger',
         };
     }
 
@@ -145,13 +163,13 @@ const RIDE_SELECT_COLUMNS = `
     (
         SELECT ST_Y(d.location::geometry)
         FROM public.drivers d
-        WHERE d.id::text = r.driver_id::text
+        WHERE d.uid = r.driver_id
         LIMIT 1
     ) AS driver_lat,
     (
         SELECT ST_X(d.location::geometry)
         FROM public.drivers d
-        WHERE d.id::text = r.driver_id::text
+        WHERE d.uid = r.driver_id
         LIMIT 1
     ) AS driver_lng
 `;
@@ -160,8 +178,11 @@ function mapRideRow(row: any) {
     if (!row) return null;
 
     return {
-        id: row.id,
+        // bigint → JSON number so the Dart client never receives a string
+        // for a value typed as int.
+        id: row.id !== null && row.id !== undefined ? Number(row.id) : null,
         passengerId: row.passenger_id,
+        // VARCHAR — the driver's Firebase UID.
         driverId: row.driver_id,
         status: row.status,
         rideType: row.ride_type,
@@ -198,7 +219,6 @@ function mapRideRow(row: any) {
                     lng: Number(row.destination_lng),
                 }
                 : null,
-        // Snake-case aliases are consumed by the existing passenger map.
         pickup_lat: row.pickup_lat !== null ? Number(row.pickup_lat) : null,
         pickup_lng: row.pickup_lng !== null ? Number(row.pickup_lng) : null,
         dest_lat: row.destination_lat !== null ? Number(row.destination_lat) : null,
@@ -569,15 +589,9 @@ async function notifyNearbyDrivers(
 | Notify Specific Driver  (targeted — used when passenger tapped a driver)
 |--------------------------------------------------------------------------
 |
-| Unlike notifyNearbyDrivers(), this does NOT apply a distance filter.
-| The passenger explicitly chose this driver, so distance is irrelevant
-| (their stored location may be stale, or the driver may have moved
-| since the passenger last saw them on the map).
-|
-| Safety checks are still enforced (approved / online / available /
-| active subscription) — defence-in-depth against race conditions where
-| the driver toggled state between the pre-insert availability check
-| and the notification send.
+| Takes the driver's numeric PK (from POST /rides body).  The row written
+| to rides.driver_id by that caller is the UID — this function only does
+| the notification lookup by PK.
 |
 */
 async function notifySpecificDriver(
@@ -770,8 +784,10 @@ async function notifyPassenger(
 |--------------------------------------------------------------------------
 | Notify a specific driver about a lifecycle change on their ride
 |--------------------------------------------------------------------------
+|
+| Takes the driver's UID (matches rides.driver_id and drivers.uid).
+|
 */
-
 async function notifyDriverAboutRide(
     driverUid: string,
     title: string,
@@ -838,7 +854,7 @@ router.post(
                 payment_method,
                 pickup_address,
                 destination_address,
-                driver_id, // ⬅ optional: driver the passenger tapped
+                driver_id, // numeric PK of the driver the passenger tapped
             } = req.body;
 
             console.log('🔥 Creating ride for Firebase UID:', uid);
@@ -884,7 +900,10 @@ router.post(
             // =========================================================
             // DRIVER AVAILABILITY CHECK
             // =========================================================
+            // requestedDriverId  → numeric PK (used for notifications)
+            // requestedDriverUid → Firebase UID (written to rides.driver_id)
             let requestedDriverId: number | null = null;
+            let requestedDriverUid: string | null = null;
 
             if (
                 driver_id !== null &&
@@ -923,7 +942,7 @@ router.post(
                         EXISTS (
                             SELECT 1
                             FROM public.rides r
-                            WHERE r.driver_id = d.id::text
+                            WHERE r.driver_id = d.uid
                               AND r.status IN ('accepted','arrived','started')
                         ) AS has_active_ride
                     FROM public.drivers d
@@ -984,6 +1003,7 @@ router.post(
                 }
 
                 requestedDriverId = parsedDriverId;
+                requestedDriverUid = String(targetDriver.uid);
             }
 
             const activeRideResult = await pool.query(
@@ -1003,6 +1023,28 @@ router.post(
                     success: false,
                     message: 'You already have an active ride.',
                     rideId: activeRideResult.rows[0].id,
+                });
+            }
+
+            const outstandingPayment = await pool.query(
+                `SELECT id, fare, payment_method
+                   FROM public.rides
+                  WHERE passenger_id = $1::integer
+                    AND status = 'completed'
+                    AND payment_status <> 'paid'
+                    AND payment_method IN ('mtn_momo', 'telecel_cash', 'airteltigo_money')
+                  ORDER BY completed_at DESC NULLS LAST
+                  LIMIT 1`,
+                [passenger.id]
+            );
+
+            if ((outstandingPayment.rowCount ?? 0) > 0) {
+                return res.status(402).json({
+                    success: false,
+                    code: 'OUTSTANDING_RIDE_PAYMENT',
+                    message: 'Please settle your previous completed ride payment before requesting another ride.',
+                    rideId: outstandingPayment.rows[0].id,
+                    amount: Number(outstandingPayment.rows[0].fare),
                 });
             }
 
@@ -1116,9 +1158,8 @@ router.post(
                     rideType,
                     pickup_address ?? null,
                     destination_address ?? null,
-                    requestedDriverId !== null
-                        ? String(requestedDriverId)
-                        : null,
+                    // rides.driver_id holds the Firebase UID
+                    requestedDriverUid,
                 ]
             );
 
@@ -1131,9 +1172,6 @@ router.post(
                     : ' (broadcast)')
             );
 
-            // =========================================================
-            // Directed vs broadcast notification
-            // =========================================================
             const notificationPayload = {
                 passenger_name: passenger.full_name || 'Passenger',
                 pickup_address: pickup_address || '',
@@ -1161,9 +1199,10 @@ router.post(
 
             return res.status(201).json({
                 success: true,
-                rideId: ride.id,
+                rideId: Number(ride.id),
                 ride: {
                     ...ride,
+                    id: Number(ride.id),
                     pickup: { lat: pickupLat, lng: pickupLng },
                     destination: {
                         lat: destinationLat,
@@ -1171,10 +1210,11 @@ router.post(
                     },
                 },
                 directedDriverId: requestedDriverId,
-                message:
-                    requestedDriverId !== null
-                        ? 'Ride request sent to your selected driver.'
-                        : 'Ride request created successfully.',
+                paymentRequired: false,
+                rideStatus: 'requested',
+                message: requestedDriverId !== null
+                    ? 'Ride request sent to your selected driver.'
+                    : 'Ride request created successfully.',
             });
         } catch (error: unknown) {
             console.error('❌ RIDE CREATION ERROR:', error);
@@ -1201,10 +1241,6 @@ router.post(
 /* =========================================================================
  * =========================  GET CURRENT RIDE  ============================
  * =========================================================================
- * Returns the caller's current active ride, or `{ ride: null }` if none.
- * A driver sees only rides already assigned to them (accepted/arrived/
- * started); pending requests are surfaced through driver_notifications
- * and the ride-details endpoint by id.
  */
 router.get(
     '/rides/current',
@@ -1250,7 +1286,7 @@ router.get(
                     ORDER BY r.requested_at DESC
                     LIMIT 1
                     `,
-                    [String(actor.id)]
+                    [actor.uid]
                 );
                 rideRow = r.rows[0];
             }
@@ -1272,8 +1308,6 @@ router.get(
 /* =========================================================================
  * =========================  RIDE HISTORY  ================================
  * =========================================================================
- * Paginated ride history for the authenticated user. Includes terminal
- * and in-progress rides.
  */
 router.get(
     '/rides/history',
@@ -1303,8 +1337,8 @@ router.get(
 
             const filterColumn =
                 actor.role === 'passenger' ? 'passenger_id' : 'driver_id';
-            const filterValue =
-                actor.role === 'passenger' ? actor.id : String(actor.id);
+            const filterValue: number | string =
+                actor.role === 'passenger' ? actor.id : actor.uid;
 
             const countResult = await pool.query(
                 `SELECT COUNT(*)::int AS total
@@ -1346,15 +1380,271 @@ router.get(
 );
 
 /* =========================================================================
- * =========================  GET RIDE BY ID  ==============================
+ * ========================  GET PENDING RIDES  ============================
  * =========================================================================
- * Only the ride's passenger or assigned driver may read it.
+ *
+ * Driver-facing.  Returns every `requested` ride that is currently
+ * offered to the authenticated driver:
+ *
+ *   • Directed rides  → rides.driver_id = me  (no distance filter)
+ *   • Broadcast rides → rides.driver_id IS NULL AND (
+ *           pickup within `radiusKm` of (lat,lng)
+ *        OR the ride was explicitly pushed to this driver in
+ *           driver_notifications within the last 10 minutes
+ *     )
+ *
+ * MUST be registered before GET /rides/:id so "pending" is not parsed
+ * as an :id.
+ *
  */
-/**
- * Driver live-location update. Only the assigned driver may publish a
- * location, and only while the ride is in the started state.
- * The coordinates are stored in drivers.location, which is already used
- * by the dispatch queries in this project.
+router.get(
+    '/rides/pending',
+    verifyFirebaseToken,
+    async (req: AuthenticatedRequest, res: Response) => {
+        try {
+            const uid = getAuthenticatedUid(req);
+            if (!uid) {
+                return res
+                    .status(401)
+                    .json({ success: false, message: 'Unauthenticated.' });
+            }
+
+            // ---- Driver eligibility ------------------------------------
+            const driverResult = await pool.query(
+                `
+                SELECT
+                    d.id,
+                    d.uid,
+                    d.status,
+                    d.is_online,
+                    d.is_available,
+                    EXISTS (
+                        SELECT 1
+                        FROM public.driver_subscriptions ds
+                        WHERE ds.driver_id = d.id
+                          AND ds.status IN ('active', 'trial')
+                          AND ds.starts_at <= NOW()
+                          AND ds.expires_at > NOW()
+                    ) AS has_active_subscription,
+                    EXISTS (
+                        SELECT 1
+                        FROM public.rides r
+                        WHERE r.driver_id = d.uid
+                          AND r.status IN ('accepted','arrived','started')
+                    ) AS has_active_ride
+                FROM public.drivers d
+                WHERE d.uid = $1::text
+                LIMIT 1
+                `,
+                [uid]
+            );
+
+            if (driverResult.rows.length === 0) {
+                return res.status(404).json({
+                    success: false,
+                    message: 'Driver profile not found.',
+                });
+            }
+
+            const driver = driverResult.rows[0];
+
+            if (driver.status !== 'approved') {
+                return res.status(403).json({
+                    success: false,
+                    code: 'DRIVER_NOT_APPROVED',
+                    message: 'Driver account is not approved.',
+                });
+            }
+
+            if (!driver.is_online) {
+                return res.status(400).json({
+                    success: false,
+                    code: 'DRIVER_OFFLINE',
+                    message: 'Go online to receive ride requests.',
+                });
+            }
+
+            if (!driver.has_active_subscription) {
+                return res.status(403).json({
+                    success: false,
+                    code: 'DRIVER_NO_SUBSCRIPTION',
+                    message:
+                        'An active subscription is required to receive ride requests.',
+                });
+            }
+
+            // Already on a ride → nothing pending to show
+            if (driver.has_active_ride) {
+                return res.status(200).json({
+                    success: true,
+                    rides: [],
+                });
+            }
+
+            // ---- Query params ------------------------------------------
+            const query = req.query as Record<string, string | undefined>;
+            const body = (req.body ?? {}) as Record<string, unknown>;
+
+            // Defensive: Flutter sends driverId; if it's present and doesn't
+            // match the authenticated user, reject instead of silently using
+            // the wrong identity.
+            const requestedDriverIdParam = String(
+                query.driverId ?? body.driverId ?? ''
+            ).trim();
+            if (requestedDriverIdParam && requestedDriverIdParam !== uid) {
+                return res.status(403).json({
+                    success: false,
+                    code: 'DRIVER_ID_MISMATCH',
+                    message:
+                        'The driverId query param does not match the authenticated user.',
+                });
+            }
+
+            const lat = toNumber(query.lat ?? body.lat);
+            const lng = toNumber(query.lng ?? body.lng);
+            const radiusKm = toNumber(
+                query.radiusKm ?? body.radiusKm,
+                10
+            ) ?? 10;
+
+            if (
+                lat === null || lng === null ||
+                lat < -90 || lat > 90 ||
+                lng < -180 || lng > 180
+            ) {
+                return res.status(400).json({
+                    success: false,
+                    message:
+                        'Valid lat and lng query params are required.',
+                });
+            }
+
+            // Clamp to a sane range: 100 m … 50 km.
+            const radiusMeters = Math.max(
+                100,
+                Math.min(radiusKm, 50) * 1000
+            );
+
+            const result = await pool.query(
+                `
+                SELECT
+                    r.id,
+                    r.passenger_id,
+                    r.driver_id,
+                    r.status,
+                    r.ride_type,
+                    r.payment_method,
+                    r.payment_status,
+                    r.distance,
+                    r.duration,
+                    r.fare,
+                    r.pickup_address,
+                    r.destination_address,
+                    r.requested_at,
+                    r.updated_at,
+                    ST_Y(r.pickup::geometry)      AS pickup_lat,
+                    ST_X(r.pickup::geometry)      AS pickup_lng,
+                    ST_Y(r.destination::geometry) AS destination_lat,
+                    ST_X(r.destination::geometry) AS destination_lng,
+                    p.full_name                   AS passenger_name,
+                    p.firebase_uid                AS passenger_uid,
+                    p.profile_photo_url           AS passenger_photo_url,
+                    p.phone                       AS passenger_phone,
+                    ST_Distance(
+                        r.pickup::geography,
+                        ST_SetSRID(
+                            ST_MakePoint(
+                                $1::double precision,
+                                $2::double precision
+                            ),
+                            4326
+                        )::geography
+                    ) AS distance_from_driver_m
+                FROM public.rides r
+                INNER JOIN public.passengers p
+                    ON p.id = r.passenger_id
+                INNER JOIN public.drivers d
+                    ON d.uid = $3::text
+                WHERE r.status = 'requested'
+                  AND r.requested_at > NOW() - INTERVAL '10 minutes'
+                  AND (
+                        -- Directed to me (already assigned)
+                        r.driver_id = $3::text
+                     OR (
+                          -- Broadcast and either close, or previously pushed to me
+                          r.driver_id IS NULL
+                          AND (
+                                ST_DWithin(
+                                    r.pickup::geography,
+                                    ST_SetSRID(
+                                        ST_MakePoint(
+                                            $1::double precision,
+                                            $2::double precision
+                                        ),
+                                        4326
+                                    )::geography,
+                                    $4::double precision
+                                )
+                             OR EXISTS (
+                                    SELECT 1
+                                    FROM public.driver_notifications dn
+                                    WHERE dn.ride_id = r.id
+                                      AND dn.driver_id = d.id
+                                      AND dn.type = 'new_ride_request'
+                                      AND dn.created_at
+                                          > NOW() - INTERVAL '10 minutes'
+                                )
+                          )
+                     )
+                  )
+                ORDER BY r.requested_at DESC
+                LIMIT 50
+                `,
+                [lng, lat, driver.uid, radiusMeters]
+            );
+
+            const rides = result.rows.map((row) => {
+                const base = mapRideRow(row);
+                return {
+                    ...base,
+                    // Additional driver-facing fields
+                    passenger: {
+                        id: row.passenger_id,
+                        uid: row.passenger_uid,
+                        fullName: row.passenger_name,
+                        profilePhotoUrl: row.passenger_photo_url,
+                        phone: row.passenger_phone,
+                    },
+                    distanceFromDriverMeters:
+                        row.distance_from_driver_m !== null &&
+                            row.distance_from_driver_m !== undefined
+                            ? Number(row.distance_from_driver_m)
+                            : null,
+                };
+            });
+
+            console.log(
+                `📋 /rides/pending driver=${driver.uid} ` +
+                `lat=${lat} lng=${lng} radiusKm=${radiusKm} → ${rides.length} ride(s)`
+            );
+
+            return res.status(200).json({
+                success: true,
+                rides,
+            });
+        } catch (error) {
+            console.error('❌ GET /rides/pending error:', error);
+            return res.status(500).json({
+                success: false,
+                message: 'Failed to fetch pending rides.',
+            });
+        }
+    }
+);
+
+/* =========================================================================
+ * ========================  DRIVER LIVE LOCATION  =========================
+ * =========================================================================
  */
 router.post(
     '/rides/:id/location',
@@ -1413,7 +1703,7 @@ router.post(
                 });
             }
 
-            if (String(ride.driver_id) !== String(actor.id)) {
+            if (String(ride.driver_id) !== actor.uid) {
                 return res.status(403).json({
                     success: false,
                     message: 'You are not assigned to this ride.',
@@ -1458,6 +1748,10 @@ router.post(
     }
 );
 
+/* =========================================================================
+ * =========================  GET RIDE BY ID  ==============================
+ * =========================================================================
+ */
 router.get(
     '/rides/:id',
     verifyFirebaseToken,
@@ -1507,7 +1801,7 @@ router.get(
             const isAssignedDriver =
                 actor.role === 'driver' &&
                 rideRow.driver_id !== null &&
-                String(rideRow.driver_id) === String(actor.id);
+                String(rideRow.driver_id) === actor.uid;
 
             if (!isPassenger && !isAssignedDriver) {
                 return res.status(403).json({
@@ -1531,9 +1825,6 @@ router.get(
 /* =========================================================================
  * =========================  ACCEPT RIDE  =================================
  * =========================================================================
- * Driver accepts a ride. Works for both directed (driver_id pre-set)
- * and broadcast (driver_id NULL) rides. Atomic update prevents two
- * drivers from accepting the same broadcast ride simultaneously.
  */
 router.post(
     '/rides/:id/accept',
@@ -1554,7 +1845,6 @@ router.post(
                     .json({ success: false, message: 'Invalid ride ID.' });
             }
 
-            // Resolve driver
             const driverResult = await pool.query(
                 `
                 SELECT
@@ -1608,7 +1898,6 @@ router.post(
                 });
             }
 
-            // Atomic conditional update — only one driver can win.
             const updateResult = await pool.query(
                 `
                 UPDATE public.rides
@@ -1626,11 +1915,10 @@ router.post(
                     id, passenger_id, driver_id, status,
                     pickup_address, destination_address
                 `,
-                [String(driver.id), rideId]
+                [driver.uid, rideId]
             );
 
             if (updateResult.rowCount === 0) {
-                // Distinguish "wrong driver" from "already taken".
                 const check = await pool.query(
                     `SELECT status, driver_id FROM public.rides WHERE id = $1`,
                     [rideId]
@@ -1647,7 +1935,7 @@ router.post(
 
                 if (
                     row.driver_id !== null &&
-                    String(row.driver_id) !== String(driver.id)
+                    String(row.driver_id) !== driver.uid
                 ) {
                     return res.status(403).json({
                         success: false,
@@ -1666,7 +1954,6 @@ router.post(
 
             const ride = updateResult.rows[0];
 
-            // Mark driver busy
             await pool.query(
                 `UPDATE public.drivers
                  SET is_available = false, updated_at = NOW()
@@ -1674,7 +1961,6 @@ router.post(
                 [driver.id]
             );
 
-            // Notify passenger
             await notifyPassenger({
                 passengerId: Number(ride.passenger_id),
                 title: 'Driver on the way',
@@ -1684,7 +1970,7 @@ router.post(
                 status: 'accepted',
                 rideId: Number(ride.id),
                 extraData: {
-                    driverId: String(driver.id),
+                    driverId: driver.uid,
                     driverName: driver.full_name || 'Driver',
                 },
             });
@@ -1706,9 +1992,6 @@ router.post(
 /* =========================================================================
  * ========================  DECLINE RIDE  =================================
  * =========================================================================
- * Only the directed driver (rides.driver_id = me) may decline a ride
- * they were specifically offered. Broadcast rides are declined by
- * simply not accepting them (they time out naturally).
  */
 router.post(
     '/rides/:id/decline',
@@ -1755,7 +2038,7 @@ router.post(
                 RETURNING
                     id, passenger_id, pickup_address, destination_address
                 `,
-                [rideId, String(driver.id)]
+                [rideId, driver.uid]
             );
 
             if (updateResult.rowCount === 0) {
@@ -1795,7 +2078,6 @@ router.post(
 /* =========================================================================
  * ========================  ARRIVED AT PICKUP  ============================
  * =========================================================================
- * Driver signals they arrived at the pickup point.
  */
 router.post(
     '/rides/:id/arrive',
@@ -1817,7 +2099,7 @@ router.post(
             }
 
             const driverResult = await pool.query(
-                `SELECT id, full_name FROM public.drivers
+                `SELECT id, uid, full_name FROM public.drivers
                  WHERE uid = $1::text LIMIT 1`,
                 [uid]
             );
@@ -1839,7 +2121,7 @@ router.post(
                   AND driver_id = $2::text
                 RETURNING id, passenger_id, pickup_address
                 `,
-                [rideId, String(driver.id)]
+                [rideId, driver.uid]
             );
 
             if (updateResult.rowCount === 0) {
@@ -1903,7 +2185,7 @@ router.post(
             }
 
             const driverResult = await pool.query(
-                `SELECT id, full_name FROM public.drivers
+                `SELECT id, uid, full_name FROM public.drivers
                  WHERE uid = $1::text LIMIT 1`,
                 [uid]
             );
@@ -1925,7 +2207,7 @@ router.post(
                   AND driver_id = $2::text
                 RETURNING id, passenger_id
                 `,
-                [rideId, String(driver.id)]
+                [rideId, driver.uid]
             );
 
             if (updateResult.rowCount === 0) {
@@ -1965,8 +2247,6 @@ router.post(
 /* =========================================================================
  * ========================  COMPLETE RIDE  ================================
  * =========================================================================
- * Marks the ride completed, sets completed_at, computes earnings if
- * not already set, and restores driver availability.
  */
 router.post(
     '/rides/:id/complete',
@@ -2018,22 +2298,24 @@ router.post(
                             WHEN payment_method = 'cash' THEN NOW()
                             ELSE paid_at
                         END,
-                    driver_earnings = COALESCE(
-                        driver_earnings,
-                        CASE
-                            WHEN fare IS NOT NULL
+                    driver_earnings = CASE
+                        WHEN payment_method = 'cash' THEN COALESCE(
+                            driver_earnings,
+                            CASE WHEN fare IS NOT NULL
                                 THEN ROUND(fare * (1 - $3::numeric), 2)
-                            ELSE NULL
-                        END
-                    ),
-                    tegaara_commission = COALESCE(
-                        tegaara_commission,
-                        CASE
-                            WHEN fare IS NOT NULL
+                                ELSE NULL END
+                        )
+                        ELSE driver_earnings
+                    END,
+                    tegaara_commission = CASE
+                        WHEN payment_method = 'cash' THEN COALESCE(
+                            tegaara_commission,
+                            CASE WHEN fare IS NOT NULL
                                 THEN ROUND(fare * $3::numeric, 2)
-                            ELSE NULL
-                        END
-                    )
+                                ELSE NULL END
+                        )
+                        ELSE tegaara_commission
+                    END
                 WHERE id = $1::integer
                   AND status = 'started'
                   AND driver_id = $2::text
@@ -2043,7 +2325,7 @@ router.post(
                     payment_method, payment_status, status,
                     completed_at, requested_at, updated_at
                 `,
-                [rideId, String(driver.id), DEFAULT_COMMISSION_RATE]
+                [rideId, driver.uid, DEFAULT_COMMISSION_RATE]
             );
 
             if (updateResult.rowCount === 0) {
@@ -2056,6 +2338,132 @@ router.post(
             }
 
             const ride = updateResult.rows[0];
+
+            // Start the Mobile Money authorization request only now that the
+            // driver has completed the ride.
+            const momoProviders: Record<string, PaystackProvider> = {
+                mtn_momo: 'mtn',
+                telecel_cash: 'vod',
+                airteltigo_money: 'atl',
+            };
+            const provider = momoProviders[String(ride.payment_method || '')];
+
+            if (provider) {
+                const paymentClient = await pool.connect();
+                let newPayment: {
+                    reference: string;
+                    transactionId: number;
+                    email: string;
+                    phone: string;
+                    passengerUid: string;
+                    amount: number;
+                } | null = null;
+
+                try {
+                    await paymentClient.query('BEGIN');
+                    const lockedRideResult = await paymentClient.query(
+                        `SELECT r.id, r.passenger_id, r.fare, r.payment_method,
+                                p.firebase_uid, p.email, p.phone
+                           FROM public.rides r
+                           JOIN public.passengers p ON p.id = r.passenger_id
+                          WHERE r.id = $1::integer
+                          FOR UPDATE OF r`,
+                        [ride.id]
+                    );
+                    const lockedRide = lockedRideResult.rows[0];
+                    const existing = await paymentClient.query(
+                        `SELECT id
+                           FROM public.ride_payment_transactions
+                          WHERE ride_id = $1
+                            AND status IN ('pending', 'processing')
+                          ORDER BY id DESC
+                          LIMIT 1`,
+                        [ride.id]
+                    );
+
+                    if (lockedRide && !existing.rowCount) {
+                        const email = String(lockedRide.email || '').trim();
+                        const phone = String(lockedRide.phone || '').trim();
+                        const passengerUid = String(lockedRide.firebase_uid || '').trim();
+                        const amount = Number(lockedRide.fare);
+
+                        if (email && phone && passengerUid && Number.isFinite(amount) && amount > 0) {
+                            const reference = generateReference('ride', passengerUid);
+                            const txResult = await paymentClient.query(
+                                `INSERT INTO public.ride_payment_transactions
+                                    (ride_id, passenger_id, reference, channel,
+                                     payment_method, amount, status, provider_response)
+                                 VALUES ($1, $2, $3, 'mobile_money', $4, $5,
+                                         'pending', '{}'::jsonb)
+                                 RETURNING id`,
+                                [lockedRide.id, lockedRide.passenger_id, reference,
+                                lockedRide.payment_method, amount]
+                            );
+                            newPayment = {
+                                reference,
+                                transactionId: Number(txResult.rows[0].id),
+                                email,
+                                phone,
+                                passengerUid,
+                                amount,
+                            };
+                        }
+                    }
+                    await paymentClient.query('COMMIT');
+                } catch (paymentSetupError) {
+                    await paymentClient.query('ROLLBACK').catch(() => { });
+                    console.error('Could not prepare post-ride Mobile Money payment:', paymentSetupError);
+                } finally {
+                    paymentClient.release();
+                }
+
+                if (newPayment) {
+                    try {
+                        const charge = await initializeMobileMoneyCharge({
+                            email: newPayment.email,
+                            amountGHS: newPayment.amount,
+                            phone: newPayment.phone,
+                            provider,
+                            reference: newPayment.reference,
+                            metadata: {
+                                purpose: 'ride_payment',
+                                ride_id: ride.id,
+                                passenger_uid: newPayment.passengerUid,
+                            },
+                        });
+
+                        await pool.query(
+                            `UPDATE public.ride_payment_transactions
+                                SET provider_response = $1::jsonb,
+                                    updated_at = NOW()
+                              WHERE id = $2`,
+                            [JSON.stringify({
+                                providerStatus: charge.status,
+                                displayText: charge.displayText,
+                                raw: charge.raw,
+                            }), newPayment.transactionId]
+                        );
+                    } catch (chargeError: any) {
+                        const definitelyRejected = Boolean(chargeError?.response?.data);
+                        await pool.query(
+                            `UPDATE public.ride_payment_transactions
+                                SET status = CASE WHEN $1 THEN 'failed' ELSE status END,
+                                    provider_response = $2::jsonb,
+                                    updated_at = NOW()
+                              WHERE id = $3`,
+                            [
+                                definitelyRejected,
+                                JSON.stringify({
+                                    initializationError: chargeError?.response?.data ||
+                                        chargeError?.message || 'Provider initialization failed',
+                                }),
+                                newPayment.transactionId,
+                            ]
+                        );
+                        console.error('Mobile Money prompt initialization failed after ride completion:', chargeError?.response?.data || chargeError?.message || chargeError);
+                    }
+                }
+            }
 
             await restoreDriverAvailability(
                 { query: pool.query.bind(pool) },
@@ -2071,7 +2479,7 @@ router.post(
                 status: 'completed',
                 rideId: Number(ride.id),
                 extraData: {
-                    driverId: String(driver.id),
+                    driverId: driver.uid,
                     fare: String(ride.fare ?? 0),
                 },
             });
@@ -2093,10 +2501,6 @@ router.post(
 /* =========================================================================
  * ========================  CANCEL RIDE  ==================================
  * =========================================================================
- * Either the passenger or the assigned driver may cancel a non-terminal
- * ride. If the ride was never assigned, no availability restore is
- * performed. If it was assigned, the driver is restored to available
- * and the other party is notified.
  */
 router.post(
     '/rides/:id/cancel',
@@ -2124,9 +2528,6 @@ router.post(
                     .json({ success: false, message: 'Profile not found.' });
             }
 
-            // Fetch current ride state before cancelling so we can:
-            //   1. verify authorization
-            //   2. pick the correct notification recipient
             const preCheck = await pool.query(
                 `
                 SELECT id, passenger_id, driver_id, status,
@@ -2160,7 +2561,7 @@ router.post(
             const isDriver =
                 actor.role === 'driver' &&
                 current.driver_id !== null &&
-                String(current.driver_id) === String(actor.id);
+                String(current.driver_id) === actor.uid;
 
             if (!isPassenger && !isDriver) {
                 return res.status(403).json({
@@ -2190,41 +2591,32 @@ router.post(
             }
 
             const cancelled = updateResult.rows[0];
+            // cancelled.driver_id is already the UID — use it directly.
+            const cancelledDriverUid: string | null =
+                cancelled.driver_id !== null
+                    ? String(cancelled.driver_id)
+                    : null;
 
-            // Restore driver availability if a driver was attached
-            if (cancelled.driver_id !== null) {
-                const dr = await pool.query(
-                    `SELECT uid FROM public.drivers WHERE id::text = $1 LIMIT 1`,
-                    [String(cancelled.driver_id)]
+            if (cancelledDriverUid) {
+                await restoreDriverAvailability(
+                    { query: pool.query.bind(pool) },
+                    cancelledDriverUid
                 );
-                if (dr.rows.length > 0) {
-                    await restoreDriverAvailability(
-                        { query: pool.query.bind(pool) },
-                        dr.rows[0].uid
-                    );
-                }
             }
 
-            // Notify the other party
             if (isPassenger) {
-                if (cancelled.driver_id !== null) {
-                    const dr = await pool.query(
-                        `SELECT uid FROM public.drivers WHERE id::text = $1 LIMIT 1`,
-                        [String(cancelled.driver_id)]
+                if (cancelledDriverUid) {
+                    await notifyDriverAboutRide(
+                        cancelledDriverUid,
+                        'Ride cancelled',
+                        'The passenger cancelled this ride.',
+                        {
+                            notificationType: 'ride_cancelled',
+                            targetScreen: 'driver_home',
+                            status: 'cancelled',
+                            rideId: String(cancelled.id),
+                        }
                     );
-                    if (dr.rows.length > 0) {
-                        await notifyDriverAboutRide(
-                            dr.rows[0].uid,
-                            'Ride cancelled',
-                            'The passenger cancelled this ride.',
-                            {
-                                notificationType: 'ride_cancelled',
-                                targetScreen: 'driver_home',
-                                status: 'cancelled',
-                                rideId: String(cancelled.id),
-                            }
-                        );
-                    }
                 }
             } else {
                 await notifyPassenger({
