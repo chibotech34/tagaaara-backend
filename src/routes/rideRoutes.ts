@@ -18,9 +18,9 @@ const router = Router();
 | Constants
 |--------------------------------------------------------------------------
 |
-| Commission rate used only as a fallback when driver_earnings /
-| tegaara_commission are still NULL on ride completion. Replace with
-| your real settlement pipeline if it is handled by wallet routes.
+| Commission rate fallback. The DB triggers (enforce_flat_commission,
+| settle_paid_ride) currently hard-code 0.10, so this only matters when
+| those triggers do NOT run (e.g. fare was written outside the trigger).
 |
 */
 const DEFAULT_COMMISSION_RATE = 0.15;
@@ -29,6 +29,18 @@ const DEFAULT_COMMISSION_RATE = 0.15;
 |--------------------------------------------------------------------------
 | Types
 |--------------------------------------------------------------------------
+|
+| NOTE ON ID CONVENTION
+| ---------------------
+| The database schema expects rides.driver_id to hold the driver's
+| Firebase UID (see triggers: "SELECT id FROM public.drivers
+| WHERE uid = NEW.driver_id").  rides.passenger_id, by contrast, holds
+| the numeric passengers PK.
+|
+| Consequently:
+|   - every write/read/compare against rides.driver_id must use actor.uid
+|   - every write/read/compare against rides.passenger_id uses actor.id
+|
 */
 
 interface LocationPoint {
@@ -40,7 +52,8 @@ type ActorRole = 'passenger' | 'driver';
 
 interface Actor {
     role: ActorRole;
-    id: number;
+    id: number;     // numeric PK (passengers.id / drivers.id)
+    uid: string;    // Firebase UID (passengers.firebase_uid / drivers.uid)
     fullName: string;
 }
 
@@ -66,30 +79,34 @@ function getAuthenticatedUid(req: AuthenticatedRequest): string | null {
 async function resolveActor(uid: string): Promise<Actor | null> {
     const [driverResult, passengerResult] = await Promise.all([
         pool.query(
-            `SELECT id, full_name FROM public.drivers
+            `SELECT id, uid, full_name FROM public.drivers
              WHERE uid = $1::text LIMIT 1`,
             [uid]
         ),
         pool.query(
-            `SELECT id, full_name FROM public.passengers
+            `SELECT id, firebase_uid, full_name FROM public.passengers
              WHERE firebase_uid = $1::text LIMIT 1`,
             [uid]
         ),
     ]);
 
     if (driverResult.rows.length > 0) {
+        const row = driverResult.rows[0];
         return {
             role: 'driver',
-            id: Number(driverResult.rows[0].id),
-            fullName: driverResult.rows[0].full_name || 'Driver',
+            id: Number(row.id),
+            uid: String(row.uid),
+            fullName: row.full_name || 'Driver',
         };
     }
 
     if (passengerResult.rows.length > 0) {
+        const row = passengerResult.rows[0];
         return {
             role: 'passenger',
-            id: Number(passengerResult.rows[0].id),
-            fullName: passengerResult.rows[0].full_name || 'Passenger',
+            id: Number(row.id),
+            uid: String(row.firebase_uid),
+            fullName: row.full_name || 'Passenger',
         };
     }
 
@@ -139,6 +156,9 @@ function toIntParam(value: unknown): number | null {
 |--------------------------------------------------------------------------
 | Ride row mapping
 |--------------------------------------------------------------------------
+|
+| Driver location lookup joins on d.uid = r.driver_id (UID convention).
+|
 */
 
 const RIDE_SELECT_COLUMNS = `
@@ -150,13 +170,13 @@ const RIDE_SELECT_COLUMNS = `
     (
         SELECT ST_Y(d.location::geometry)
         FROM public.drivers d
-        WHERE d.id::text = r.driver_id::text
+        WHERE d.uid = r.driver_id
         LIMIT 1
     ) AS driver_lat,
     (
         SELECT ST_X(d.location::geometry)
         FROM public.drivers d
-        WHERE d.id::text = r.driver_id::text
+        WHERE d.uid = r.driver_id
         LIMIT 1
     ) AS driver_lng
 `;
@@ -165,8 +185,11 @@ function mapRideRow(row: any) {
     if (!row) return null;
 
     return {
-        id: row.id,
+        // bigint → JSON number so the Dart client never receives a string
+        // for a value typed as int.
+        id: row.id !== null && row.id !== undefined ? Number(row.id) : null,
         passengerId: row.passenger_id,
+        // VARCHAR — the driver's Firebase UID.
         driverId: row.driver_id,
         status: row.status,
         rideType: row.ride_type,
@@ -203,7 +226,6 @@ function mapRideRow(row: any) {
                     lng: Number(row.destination_lng),
                 }
                 : null,
-        // Snake-case aliases are consumed by the existing passenger map.
         pickup_lat: row.pickup_lat !== null ? Number(row.pickup_lat) : null,
         pickup_lng: row.pickup_lng !== null ? Number(row.pickup_lng) : null,
         dest_lat: row.destination_lat !== null ? Number(row.destination_lat) : null,
@@ -574,15 +596,8 @@ async function notifyNearbyDrivers(
 | Notify Specific Driver  (targeted — used when passenger tapped a driver)
 |--------------------------------------------------------------------------
 |
-| Unlike notifyNearbyDrivers(), this does NOT apply a distance filter.
-| The passenger explicitly chose this driver, so distance is irrelevant
-| (their stored location may be stale, or the driver may have moved
-| since the passenger last saw them on the map).
-|
-| Safety checks are still enforced (approved / online / available /
-| active subscription) — defence-in-depth against race conditions where
-| the driver toggled state between the pre-insert availability check
-| and the notification send.
+| Accepts the driver's numeric PK for the notification lookup, because
+| the caller (POST /rides) already validates the driver by PK.
 |
 */
 async function notifySpecificDriver(
@@ -775,8 +790,10 @@ async function notifyPassenger(
 |--------------------------------------------------------------------------
 | Notify a specific driver about a lifecycle change on their ride
 |--------------------------------------------------------------------------
+|
+| Takes the driver's UID (matches rides.driver_id and drivers.uid).
+|
 */
-
 async function notifyDriverAboutRide(
     driverUid: string,
     title: string,
@@ -843,7 +860,7 @@ router.post(
                 payment_method,
                 pickup_address,
                 destination_address,
-                driver_id, // ⬅ optional: driver the passenger tapped
+                driver_id, // numeric PK of the driver the passenger tapped
             } = req.body;
 
             console.log('🔥 Creating ride for Firebase UID:', uid);
@@ -889,7 +906,10 @@ router.post(
             // =========================================================
             // DRIVER AVAILABILITY CHECK
             // =========================================================
+            // requestedDriverId  → numeric PK (used for notifications)
+            // requestedDriverUid → Firebase UID (written to rides.driver_id)
             let requestedDriverId: number | null = null;
+            let requestedDriverUid: string | null = null;
 
             if (
                 driver_id !== null &&
@@ -928,7 +948,7 @@ router.post(
                         EXISTS (
                             SELECT 1
                             FROM public.rides r
-                            WHERE r.driver_id = d.id::text
+                            WHERE r.driver_id = d.uid
                               AND r.status IN ('accepted','arrived','started')
                         ) AS has_active_ride
                     FROM public.drivers d
@@ -989,6 +1009,7 @@ router.post(
                 }
 
                 requestedDriverId = parsedDriverId;
+                requestedDriverUid = String(targetDriver.uid);
             }
 
             const activeRideResult = await pool.query(
@@ -1143,9 +1164,8 @@ router.post(
                     rideType,
                     pickup_address ?? null,
                     destination_address ?? null,
-                    requestedDriverId !== null
-                        ? String(requestedDriverId)
-                        : null,
+                    // rides.driver_id holds the Firebase UID (see schema)
+                    requestedDriverUid,
                 ]
             );
 
@@ -1169,8 +1189,6 @@ router.post(
                 ride_type: rideType,
             };
 
-            // Driver matching is independent of payment method. Mobile Money
-            // and card are collected only after the ride is completed.
             if (requestedDriverId !== null) {
                 await notifySpecificDriver(
                     requestedDriverId,
@@ -1190,9 +1208,11 @@ router.post(
 
             return res.status(201).json({
                 success: true,
-                rideId: ride.id,
+                // bigint → number
+                rideId: Number(ride.id),
                 ride: {
                     ...ride,
+                    id: Number(ride.id),
                     pickup: { lat: pickupLat, lng: pickupLng },
                     destination: {
                         lat: destinationLat,
@@ -1280,7 +1300,7 @@ router.get(
                     ORDER BY r.requested_at DESC
                     LIMIT 1
                     `,
-                    [String(actor.id)]
+                    [actor.uid]   // driver_id holds the UID
                 );
                 rideRow = r.rows[0];
             }
@@ -1331,10 +1351,12 @@ router.get(
             );
             const offset = (page - 1) * limit;
 
+            // passengers: passenger_id is an integer (PK)
+            // drivers:    driver_id is a varchar holding the Firebase UID
             const filterColumn =
                 actor.role === 'passenger' ? 'passenger_id' : 'driver_id';
-            const filterValue =
-                actor.role === 'passenger' ? actor.id : String(actor.id);
+            const filterValue: number | string =
+                actor.role === 'passenger' ? actor.id : actor.uid;
 
             const countResult = await pool.query(
                 `SELECT COUNT(*)::int AS total
@@ -1376,15 +1398,10 @@ router.get(
 );
 
 /* =========================================================================
- * =========================  GET RIDE BY ID  ==============================
+ * ========================  DRIVER LIVE LOCATION  =========================
  * =========================================================================
- * Only the ride's passenger or assigned driver may read it.
- */
-/**
  * Driver live-location update. Only the assigned driver may publish a
  * location, and only while the ride is in the started state.
- * The coordinates are stored in drivers.location, which is already used
- * by the dispatch queries in this project.
  */
 router.post(
     '/rides/:id/location',
@@ -1443,7 +1460,8 @@ router.post(
                 });
             }
 
-            if (String(ride.driver_id) !== String(actor.id)) {
+            // driver_id holds the UID — compare against actor.uid
+            if (String(ride.driver_id) !== actor.uid) {
                 return res.status(403).json({
                     success: false,
                     message: 'You are not assigned to this ride.',
@@ -1488,6 +1506,11 @@ router.post(
     }
 );
 
+/* =========================================================================
+ * =========================  GET RIDE BY ID  ==============================
+ * =========================================================================
+ * Only the ride's passenger or assigned driver may read it.
+ */
 router.get(
     '/rides/:id',
     verifyFirebaseToken,
@@ -1537,7 +1560,7 @@ router.get(
             const isAssignedDriver =
                 actor.role === 'driver' &&
                 rideRow.driver_id !== null &&
-                String(rideRow.driver_id) === String(actor.id);
+                String(rideRow.driver_id) === actor.uid;
 
             if (!isPassenger && !isAssignedDriver) {
                 return res.status(403).json({
@@ -1639,6 +1662,7 @@ router.post(
             }
 
             // Atomic conditional update — only one driver can win.
+            // rides.driver_id stores the Firebase UID.
             const updateResult = await pool.query(
                 `
                 UPDATE public.rides
@@ -1656,7 +1680,7 @@ router.post(
                     id, passenger_id, driver_id, status,
                     pickup_address, destination_address
                 `,
-                [String(driver.id), rideId]
+                [driver.uid, rideId]
             );
 
             if (updateResult.rowCount === 0) {
@@ -1677,7 +1701,7 @@ router.post(
 
                 if (
                     row.driver_id !== null &&
-                    String(row.driver_id) !== String(driver.id)
+                    String(row.driver_id) !== driver.uid
                 ) {
                     return res.status(403).json({
                         success: false,
@@ -1696,7 +1720,7 @@ router.post(
 
             const ride = updateResult.rows[0];
 
-            // Mark driver busy
+            // Mark driver busy (uses numeric PK — correct)
             await pool.query(
                 `UPDATE public.drivers
                  SET is_available = false, updated_at = NOW()
@@ -1714,7 +1738,7 @@ router.post(
                 status: 'accepted',
                 rideId: Number(ride.id),
                 extraData: {
-                    driverId: String(driver.id),
+                    driverId: driver.uid,   // UID — matches rides.driver_id
                     driverName: driver.full_name || 'Driver',
                 },
             });
@@ -1785,7 +1809,7 @@ router.post(
                 RETURNING
                     id, passenger_id, pickup_address, destination_address
                 `,
-                [rideId, String(driver.id)]
+                [rideId, driver.uid]
             );
 
             if (updateResult.rowCount === 0) {
@@ -1847,7 +1871,7 @@ router.post(
             }
 
             const driverResult = await pool.query(
-                `SELECT id, full_name FROM public.drivers
+                `SELECT id, uid, full_name FROM public.drivers
                  WHERE uid = $1::text LIMIT 1`,
                 [uid]
             );
@@ -1869,7 +1893,7 @@ router.post(
                   AND driver_id = $2::text
                 RETURNING id, passenger_id, pickup_address
                 `,
-                [rideId, String(driver.id)]
+                [rideId, driver.uid]
             );
 
             if (updateResult.rowCount === 0) {
@@ -1933,7 +1957,7 @@ router.post(
             }
 
             const driverResult = await pool.query(
-                `SELECT id, full_name FROM public.drivers
+                `SELECT id, uid, full_name FROM public.drivers
                  WHERE uid = $1::text LIMIT 1`,
                 [uid]
             );
@@ -1955,7 +1979,7 @@ router.post(
                   AND driver_id = $2::text
                 RETURNING id, passenger_id
                 `,
-                [rideId, String(driver.id)]
+                [rideId, driver.uid]
             );
 
             if (updateResult.rowCount === 0) {
@@ -2075,7 +2099,7 @@ router.post(
                     payment_method, payment_status, status,
                     completed_at, requested_at, updated_at
                 `,
-                [rideId, String(driver.id), DEFAULT_COMMISSION_RATE]
+                [rideId, driver.uid, DEFAULT_COMMISSION_RATE]
             );
 
             if (updateResult.rowCount === 0) {
@@ -2236,7 +2260,7 @@ router.post(
                 status: 'completed',
                 rideId: Number(ride.id),
                 extraData: {
-                    driverId: String(driver.id),
+                    driverId: driver.uid,    // UID
                     fare: String(ride.fare ?? 0),
                 },
             });
@@ -2325,7 +2349,7 @@ router.post(
             const isDriver =
                 actor.role === 'driver' &&
                 current.driver_id !== null &&
-                String(current.driver_id) === String(actor.id);
+                String(current.driver_id) === actor.uid;
 
             if (!isPassenger && !isDriver) {
                 return res.status(403).json({
@@ -2355,41 +2379,34 @@ router.post(
             }
 
             const cancelled = updateResult.rows[0];
+            // cancelled.driver_id is already the UID — use it directly.
+            const cancelledDriverUid: string | null =
+                cancelled.driver_id !== null
+                    ? String(cancelled.driver_id)
+                    : null;
 
             // Restore driver availability if a driver was attached
-            if (cancelled.driver_id !== null) {
-                const dr = await pool.query(
-                    `SELECT uid FROM public.drivers WHERE id::text = $1 LIMIT 1`,
-                    [String(cancelled.driver_id)]
+            if (cancelledDriverUid) {
+                await restoreDriverAvailability(
+                    { query: pool.query.bind(pool) },
+                    cancelledDriverUid
                 );
-                if (dr.rows.length > 0) {
-                    await restoreDriverAvailability(
-                        { query: pool.query.bind(pool) },
-                        dr.rows[0].uid
-                    );
-                }
             }
 
             // Notify the other party
             if (isPassenger) {
-                if (cancelled.driver_id !== null) {
-                    const dr = await pool.query(
-                        `SELECT uid FROM public.drivers WHERE id::text = $1 LIMIT 1`,
-                        [String(cancelled.driver_id)]
+                if (cancelledDriverUid) {
+                    await notifyDriverAboutRide(
+                        cancelledDriverUid,
+                        'Ride cancelled',
+                        'The passenger cancelled this ride.',
+                        {
+                            notificationType: 'ride_cancelled',
+                            targetScreen: 'driver_home',
+                            status: 'cancelled',
+                            rideId: String(cancelled.id),
+                        }
                     );
-                    if (dr.rows.length > 0) {
-                        await notifyDriverAboutRide(
-                            dr.rows[0].uid,
-                            'Ride cancelled',
-                            'The passenger cancelled this ride.',
-                            {
-                                notificationType: 'ride_cancelled',
-                                targetScreen: 'driver_home',
-                                status: 'cancelled',
-                                rideId: String(cancelled.id),
-                            }
-                        );
-                    }
                 }
             } else {
                 await notifyPassenger({
