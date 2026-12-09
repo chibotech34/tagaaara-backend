@@ -16,6 +16,15 @@ import {
 
 const router = Router();
 
+/** Detect an explicit provider-side insufficient-funds rejection. */
+function isInsufficientFundsError(error: any): boolean {
+  const providerPayload = error?.response?.data ?? error?.data ?? {};
+  const combined = `${String(error?.message || '')} ${JSON.stringify(providerPayload)}`
+    .toLowerCase();
+
+  return /insufficient funds|insufficient balance|not enough funds|not enough balance|low balance|balance too low|low_balance_or_payee_limit_reached/.test(combined);
+}
+
 /* ==========================================================================
  * TYPES
  * ========================================================================== */
@@ -634,13 +643,20 @@ router.post(
         error?.response?.data || error?.message || error,
       );
 
-      return res.status(502).json({
+      const insufficientFunds = isInsufficientFundsError(error);
+
+      return res.status(insufficientFunds ? 402 : 502).json({
         success: false,
-        code: 'MOMO_INITIALIZATION_FAILED',
-        message:
-          error?.response?.data?.message ||
+        paymentStatus: 'failed',
+        code: insufficientFunds
+          ? 'INSUFFICIENT_FUNDS'
+          : 'MOMO_INITIALIZATION_FAILED',
+        message: insufficientFunds
+          ? 'Insufficient Mobile Money balance. Please top up your account or select a different payment method or network.'
+          : error?.response?.data?.message ||
           error?.message ||
           'Could not initialize payment.',
+        canRetryWithAnotherMethod: insufficientFunds,
       });
     } finally {
       client.release();
@@ -732,12 +748,18 @@ router.post(
         error?.response?.data || error?.message || error,
       );
 
-      return res.status(502).json({
+      const insufficientFunds = isInsufficientFundsError(error);
+
+      return res.status(insufficientFunds ? 402 : 502).json({
         success: false,
-        code: 'OTP_SUBMISSION_FAILED',
-        message:
-          error?.message ||
-          'OTP submission failed.',
+        paymentStatus: insufficientFunds ? 'failed' : 'pending',
+        code: insufficientFunds
+          ? 'INSUFFICIENT_FUNDS'
+          : 'OTP_SUBMISSION_FAILED',
+        message: insufficientFunds
+          ? 'Insufficient Mobile Money balance. Please top up your account or select a different payment method or network.'
+          : error?.message || 'OTP submission failed.',
+        canRetryWithAnotherMethod: insufficientFunds,
       });
     }
   },
