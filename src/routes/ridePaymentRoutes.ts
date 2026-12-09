@@ -10,21 +10,11 @@ import {
   generateReference,
   initializeMobileMoneyCharge,
   submitOtp,
-  submitPin,
   verifyTransaction,
   PaystackProvider,
 } from '../services/paystackService';
 
 const router = Router();
-
-/** Detect an explicit provider-side insufficient-funds rejection. */
-function isInsufficientFundsError(error: any): boolean {
-  const providerPayload = error?.response?.data ?? error?.data ?? {};
-  const combined = `${String(error?.message || '')} ${JSON.stringify(providerPayload)}`
-    .toLowerCase();
-
-  return /insufficient funds|insufficient balance|not enough funds|not enough balance|low balance|balance too low|low_balance_or_payee_limit_reached/.test(combined);
-}
 
 /* ==========================================================================
  * TYPES
@@ -95,6 +85,29 @@ function methodProvider(
     default:
       return null;
   }
+}
+
+/**
+ * Paystack may return a generic gateway code for several different causes.
+ * Do not translate LOW_BALANCE_OR_PAYEE_LIMIT_REACHED_OR_NOT_ALLOWED into
+ * an assertion that the passenger has insufficient funds.
+ */
+function getGatewayFailureCode(raw: unknown): string | null {
+  const serialized = JSON.stringify(raw ?? {}).toUpperCase();
+
+  if (serialized.includes('LOW_BALANCE_OR_PAYEE_LIMIT_REACHED_OR_NOT_ALLOWED')) {
+    return 'LOW_BALANCE_OR_PAYEE_LIMIT_REACHED_OR_NOT_ALLOWED';
+  }
+
+  return null;
+}
+
+function getPaymentFailureMessage(gatewayCode: string | null): string {
+  if (gatewayCode === 'LOW_BALANCE_OR_PAYEE_LIMIT_REACHED_OR_NOT_ALLOWED') {
+    return 'Your Mobile Money provider could not approve this payment. Possible reasons include insufficient wallet balance, a transaction limit, or a provider restriction. Check your wallet and limits, or try another payment method.';
+  }
+
+  return 'Your payment was declined by the payment provider. Please try again or choose another payment method.';
 }
 
 function sendRideError(
@@ -584,21 +597,32 @@ router.post(
             reference,
             channel,
             payment_method,
+            provider,
             amount,
+            currency,
             status,
             authorization_url,
             access_code,
             provider_response
           )
          VALUES
-          ($1, $2, $3, $4, $5, $6, 'pending', $7, $8, $9::jsonb)`,
+          ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12::jsonb)`,
         [
           id,
           ride.passenger_id,
           reference,
           channel,
           paymentMethod,
+          'paystack',
           fare,
+          'GHS',
+          // A definitive provider decline is terminal. A provider success is
+          // still kept pending locally until the verify endpoint validates
+          // the exact reference, currency and amount.
+          String(paymentStatus).toLowerCase() === 'failed' ||
+            String(paymentStatus).toLowerCase() === 'abandoned'
+            ? 'failed'
+            : 'pending',
           authorizationUrl,
           accessCode,
           JSON.stringify(providerResponse),
@@ -634,7 +658,12 @@ router.post(
         amount: fare,
         currency: 'GHS',
         paymentMethod,
-        paymentStatus: 'pending',
+        paymentStatus:
+          ['failed', 'abandoned'].includes(String(paymentStatus).toLowerCase())
+            ? 'failed'
+            : 'pending',
+        canRetryWithAnotherMethod:
+          ['failed', 'abandoned'].includes(String(paymentStatus).toLowerCase()),
       });
     } catch (error: any) {
       await client.query('ROLLBACK').catch(() => { });
@@ -644,20 +673,13 @@ router.post(
         error?.response?.data || error?.message || error,
       );
 
-      const insufficientFunds = isInsufficientFundsError(error);
-
-      return res.status(insufficientFunds ? 402 : 502).json({
+      return res.status(502).json({
         success: false,
-        paymentStatus: 'failed',
-        code: insufficientFunds
-          ? 'INSUFFICIENT_FUNDS'
-          : 'MOMO_INITIALIZATION_FAILED',
-        message: insufficientFunds
-          ? 'Insufficient Mobile Money balance. Please top up your account or select a different payment method or network.'
-          : error?.response?.data?.message ||
+        code: 'MOMO_INITIALIZATION_FAILED',
+        message:
+          error?.response?.data?.message ||
           error?.message ||
           'Could not initialize payment.',
-        canRetryWithAnotherMethod: insufficientFunds,
       });
     } finally {
       client.release();
@@ -749,98 +771,12 @@ router.post(
         error?.response?.data || error?.message || error,
       );
 
-      const insufficientFunds = isInsufficientFundsError(error);
-
-      return res.status(insufficientFunds ? 402 : 502).json({
+      return res.status(502).json({
         success: false,
-        paymentStatus: insufficientFunds ? 'failed' : 'pending',
-        code: insufficientFunds
-          ? 'INSUFFICIENT_FUNDS'
-          : 'OTP_SUBMISSION_FAILED',
-        message: insufficientFunds
-          ? 'Insufficient Mobile Money balance. Please top up your account or select a different payment method or network.'
-          : error?.message || 'OTP submission failed.',
-        canRetryWithAnotherMethod: insufficientFunds,
-      });
-    }
-  },
-);
-
-/* ==========================================================================
- * SUBMIT MOBILE MONEY PIN
- *
- * POST /rides/:rideId/payment/pin
- * ========================================================================== */
-
-router.post(
-  '/rides/:rideId/payment/pin',
-  verifyFirebaseToken,
-  async (req: AuthenticatedRequest, res: Response) => {
-    const uid = uidOf(req);
-    const id = Number(req.params.rideId);
-    const reference = String(req.body?.reference || '').trim();
-    const pin = String(req.body?.pin || '').trim();
-
-    if (!uid) {
-      return res.status(401).json({ success: false, message: 'Unauthenticated.' });
-    }
-
-    if (!Number.isInteger(id) || id <= 0 || !reference || !pin) {
-      return res.status(400).json({
-        success: false,
-        code: 'PAYMENT_PIN_REQUIRED',
-        message: 'Ride ID, payment reference and Mobile Money PIN are required.',
-      });
-    }
-
-    try {
-      const own = await pool.query(
-        `SELECT t.reference
-           FROM public.ride_payment_transactions t
-           JOIN public.rides r ON r.id = t.ride_id
-           JOIN public.passengers p ON p.id = r.passenger_id
-          WHERE t.ride_id = $1
-            AND t.reference = $2
-            AND t.channel = 'mobile_money'
-            AND p.firebase_uid = $3`,
-        [id, reference, uid],
-      );
-
-      if (!own.rowCount) {
-        return res.status(404).json({
-          success: false,
-          code: 'PAYMENT_REFERENCE_NOT_FOUND',
-          message: 'Payment reference not found.',
-        });
-      }
-
-      const result = await submitPin({ reference, pin });
-
-      await pool.query(
-        `UPDATE public.ride_payment_transactions
-            SET provider_response = $1::jsonb, updated_at = NOW()
-          WHERE ride_id = $2 AND reference = $3`,
-        [JSON.stringify(result.raw), id, reference],
-      );
-
-      return res.json({
-        success: true,
-        reference,
-        status: result.status,
-        displayText: result.displayText,
-      });
-    } catch (error: any) {
-      console.error('Ride payment PIN failed:', error?.response?.data || error?.message || error);
-      const insufficientFunds = isInsufficientFundsError(error);
-
-      return res.status(insufficientFunds ? 402 : 502).json({
-        success: false,
-        paymentStatus: insufficientFunds ? 'failed' : 'pending',
-        code: insufficientFunds ? 'INSUFFICIENT_FUNDS' : 'PIN_SUBMISSION_FAILED',
-        message: insufficientFunds
-          ? 'Insufficient Mobile Money balance. Please top up your account or select a different payment method or network.'
-          : error?.message || 'PIN submission failed.',
-        canRetryWithAnotherMethod: insufficientFunds,
+        code: 'OTP_SUBMISSION_FAILED',
+        message:
+          error?.message ||
+          'OTP submission failed.',
       });
     }
   },
@@ -960,24 +896,22 @@ router.post(
 
       const valid =
         verified.reference === reference &&
-        verified.status === 'success' &&
-        verified.currency === 'GHS' &&
+        String(verified.status || '').toLowerCase() === 'success' &&
+        String(verified.currency || '').toUpperCase() === 'GHS' &&
         Math.round(Number(verified.amountGHS) * 100) ===
         Math.round(expectedAmount * 100) &&
         Math.round(rideFare * 100) ===
         Math.round(expectedAmount * 100);
 
       if (!valid) {
-        // Paystack can report an insufficient balance in gateway_response or
-        // another nested response field even when the top-level status is not
-        // yet 'failed'. Treat only explicit failure text as terminal; never
-        // infer insufficient funds merely from a pending verification result.
-        const providerDetails = JSON.stringify(verified.raw ?? {}).toLowerCase();
-        const insufficientFunds = /insufficient funds|insufficient balance|not enough funds|not enough balance|low balance|balance too low/.test(providerDetails);
+        // Only Paystack's explicit transaction status determines whether an
+        // attempt is terminal. A generic gateway code is useful for the
+        // passenger-facing explanation, but is not proof of insufficient funds.
+        const normalizedStatus = String(verified.status || '').toLowerCase();
+        const gatewayFailureCode = getGatewayFailureCode(verified.raw);
         const providerFailed =
-          verified.status === 'failed' ||
-          verified.status === 'abandoned' ||
-          insufficientFunds;
+          normalizedStatus === 'failed' ||
+          normalizedStatus === 'abandoned';
 
         await client.query(
           `UPDATE public.ride_payment_transactions
@@ -994,22 +928,16 @@ router.post(
 
         await client.query('COMMIT');
 
-        if (insufficientFunds) {
-          return res.status(402).json({
-            success: false,
-            paymentStatus: 'failed',
-            code: 'INSUFFICIENT_FUNDS',
-            message: 'Your Mobile Money account does not have enough funds to complete this ride payment. Add funds or choose another payment method.',
-            canRetryWithAnotherMethod: true,
-          });
-        }
-
         return res.status(402).json({
           success: false,
           paymentStatus: providerFailed ? 'failed' : 'pending',
-          code: providerFailed ? 'PAYMENT_FAILED' : 'PAYMENT_NOT_CONFIRMED',
+          code: providerFailed
+            ? gatewayFailureCode
+              ? 'MOMO_PAYMENT_DECLINED'
+              : 'PAYMENT_FAILED'
+            : 'PAYMENT_NOT_CONFIRMED',
           message: providerFailed
-            ? 'The payment was not approved. Please try again or choose another payment method.'
+            ? getPaymentFailureMessage(gatewayFailureCode)
             : 'Paystack has not confirmed the payment yet. Wait briefly and check again; do not start another charge while this one is pending.',
           canRetryWithAnotherMethod: providerFailed,
         });
