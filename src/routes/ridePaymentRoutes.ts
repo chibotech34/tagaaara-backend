@@ -10,6 +10,7 @@ import {
   generateReference,
   initializeMobileMoneyCharge,
   submitOtp,
+  submitPin,
   verifyTransaction,
   PaystackProvider,
 } from '../services/paystackService';
@@ -759,6 +760,86 @@ router.post(
         message: insufficientFunds
           ? 'Insufficient Mobile Money balance. Please top up your account or select a different payment method or network.'
           : error?.message || 'OTP submission failed.',
+        canRetryWithAnotherMethod: insufficientFunds,
+      });
+    }
+  },
+);
+
+/* ==========================================================================
+ * SUBMIT MOBILE MONEY PIN
+ *
+ * POST /rides/:rideId/payment/pin
+ * ========================================================================== */
+
+router.post(
+  '/rides/:rideId/payment/pin',
+  verifyFirebaseToken,
+  async (req: AuthenticatedRequest, res: Response) => {
+    const uid = uidOf(req);
+    const id = Number(req.params.rideId);
+    const reference = String(req.body?.reference || '').trim();
+    const pin = String(req.body?.pin || '').trim();
+
+    if (!uid) {
+      return res.status(401).json({ success: false, message: 'Unauthenticated.' });
+    }
+
+    if (!Number.isInteger(id) || id <= 0 || !reference || !pin) {
+      return res.status(400).json({
+        success: false,
+        code: 'PAYMENT_PIN_REQUIRED',
+        message: 'Ride ID, payment reference and Mobile Money PIN are required.',
+      });
+    }
+
+    try {
+      const own = await pool.query(
+        `SELECT t.reference
+           FROM public.ride_payment_transactions t
+           JOIN public.rides r ON r.id = t.ride_id
+           JOIN public.passengers p ON p.id = r.passenger_id
+          WHERE t.ride_id = $1
+            AND t.reference = $2
+            AND t.channel = 'mobile_money'
+            AND p.firebase_uid = $3`,
+        [id, reference, uid],
+      );
+
+      if (!own.rowCount) {
+        return res.status(404).json({
+          success: false,
+          code: 'PAYMENT_REFERENCE_NOT_FOUND',
+          message: 'Payment reference not found.',
+        });
+      }
+
+      const result = await submitPin({ reference, pin });
+
+      await pool.query(
+        `UPDATE public.ride_payment_transactions
+            SET provider_response = $1::jsonb, updated_at = NOW()
+          WHERE ride_id = $2 AND reference = $3`,
+        [JSON.stringify(result.raw), id, reference],
+      );
+
+      return res.json({
+        success: true,
+        reference,
+        status: result.status,
+        displayText: result.displayText,
+      });
+    } catch (error: any) {
+      console.error('Ride payment PIN failed:', error?.response?.data || error?.message || error);
+      const insufficientFunds = isInsufficientFundsError(error);
+
+      return res.status(insufficientFunds ? 402 : 502).json({
+        success: false,
+        paymentStatus: insufficientFunds ? 'failed' : 'pending',
+        code: insufficientFunds ? 'INSUFFICIENT_FUNDS' : 'PIN_SUBMISSION_FAILED',
+        message: insufficientFunds
+          ? 'Insufficient Mobile Money balance. Please top up your account or select a different payment method or network.'
+          : error?.message || 'PIN submission failed.',
         canRetryWithAnotherMethod: insufficientFunds,
       });
     }

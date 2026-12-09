@@ -1,4 +1,3 @@
-
 // src/services/paystackService.ts
 
 import axios, { AxiosError } from 'axios';
@@ -8,19 +7,14 @@ const PAYSTACK_BASE_URL = 'https://api.paystack.co';
 
 function getSecretKey(): string {
     const key = process.env.PAYSTACK_SECRET_KEY;
-
     if (!key || !key.trim()) {
         throw new Error('PAYSTACK_SECRET_KEY is not configured.');
     }
-
     return key.trim();
 }
 
-/* ==========================================================================
- * TYPES
- * ========================================================================== */
-
 export type PaystackProvider = 'mtn' | 'vod' | 'atl';
+export type PaystackAuthorizationType = 'otp' | 'pin';
 
 export interface PaystackChargeResult {
     reference: string;
@@ -40,17 +34,12 @@ export interface PaystackVerifyResult {
     raw: Record<string, unknown>;
 }
 
-/* ==========================================================================
- * HELPERS
- * ========================================================================== */
-
 export function generateReference(
     purpose: 'topup' | 'ride',
     userId: string,
 ): string {
     const suffix = crypto.randomBytes(6).toString('hex');
     const userPart = userId.replace(/[^a-zA-Z0-9]/g, '').slice(0, 10);
-
     return `TEG-${purpose.toUpperCase()}-${userPart}-${Date.now()}-${suffix}`;
 }
 
@@ -64,31 +53,35 @@ export function fromPesewas(pesewas: number): number {
 
 function getPaystackError(error: unknown, fallback: string): string {
     if (axios.isAxiosError(error)) {
-        const axiosError = error as AxiosError<{
-            message?: string;
-            code?: string;
-        }>;
-
-        const responseMessage = axiosError.response?.data?.message;
-        const statusCode = axiosError.response?.status;
-
-        if (responseMessage) {
-            return `Paystack error${statusCode ? ` (${statusCode})` : ''}: ${responseMessage}`;
+        const axiosError = error as AxiosError<any>;
+        const payload = axiosError.response?.data;
+        const responseMessage = payload?.message;
+        const responseCode = payload?.code;
+        const dataMessage = payload?.data?.message;
+        const details = [responseMessage, responseCode, dataMessage]
+            .filter((value) => value != null && String(value).trim())
+            .map(String);
+        if (details.length) {
+            return `Paystack error${axiosError.response?.status ? ` (${axiosError.response.status})` : ''}: ${details.join(' | ')}`;
         }
-
         return axiosError.message || fallback;
     }
-
-    if (error instanceof Error) {
-        return error.message;
-    }
-
+    if (error instanceof Error) return error.message;
     return fallback;
 }
 
-/* ==========================================================================
- * INITIALIZE MOBILE MONEY CHARGE
- * ========================================================================== */
+function chargeResult(responseData: any, fallbackReference: string): PaystackChargeResult {
+    const data = responseData?.data ?? {};
+    return {
+        reference: String(data.reference ?? fallbackReference),
+        status: String(data.status ?? 'pending').toLowerCase(),
+        displayText: String(
+            data.display_text ?? data.message ??
+            'Please approve the payment prompt on your phone.',
+        ),
+        raw: responseData,
+    };
+}
 
 export async function initializeMobileMoneyCharge(params: {
     email: string;
@@ -98,127 +91,64 @@ export async function initializeMobileMoneyCharge(params: {
     reference: string;
     metadata?: Record<string, unknown>;
 }): Promise<PaystackChargeResult> {
-    const {
-        email,
-        amountGHS,
-        phone,
-        provider,
-        reference,
-        metadata,
-    } = params;
+    const { email, amountGHS, phone, provider, reference, metadata } = params;
 
-    if (!email || !email.trim()) {
-        throw new Error('A valid email is required for Paystack charges.');
-    }
+    if (!email?.trim()) throw new Error('A valid email is required for Paystack charges.');
+    if (!Number.isFinite(amountGHS) || amountGHS <= 0) throw new Error('Amount must be a positive number.');
+    if (!phone || phone.trim().length < 9) throw new Error('A valid mobile money phone number is required.');
+    if (!['mtn', 'vod', 'atl'].includes(provider)) throw new Error('Unsupported mobile money provider.');
+    if (!reference?.trim()) throw new Error('Payment reference is required.');
 
-    if (!Number.isFinite(amountGHS) || amountGHS <= 0) {
-        throw new Error('Amount must be a positive number.');
-    }
-
-    if (!phone || phone.trim().length < 9) {
-        throw new Error('A valid mobile money phone number is required.');
-    }
-
-    if (!['mtn', 'vod', 'atl'].includes(provider)) {
-        throw new Error('Unsupported mobile money provider.');
-    }
-
-    if (!reference || !reference.trim()) {
-        throw new Error('Payment reference is required.');
-    }
-
-    const amountPesewas = toPesewas(amountGHS);
-
-    // Paystack expects the amount in pesewas for GHS transactions.
-    // Do not include a channels field in this charge request.
     const body = {
         email: email.trim(),
-        amount: amountPesewas,
+        amount: toPesewas(amountGHS),
         currency: 'GHS',
         reference: reference.trim(),
-        mobile_money: {
-            phone: phone.trim(),
-            provider,
-        },
+        mobile_money: { phone: phone.trim(), provider },
         metadata: metadata ?? {},
     };
 
     try {
-        const response = await axios.post(
-            `${PAYSTACK_BASE_URL}/charge`,
-            body,
-            {
-                headers: {
-                    Authorization: `Bearer ${getSecretKey()}`,
-                    'Content-Type': 'application/json',
-                },
-                timeout: 30000,
+        const response = await axios.post(`${PAYSTACK_BASE_URL}/charge`, body, {
+            headers: {
+                Authorization: `Bearer ${getSecretKey()}`,
+                'Content-Type': 'application/json',
             },
-        );
+            timeout: 30000,
+        });
 
         if (!response.data?.status) {
-            throw new Error(
-                response.data?.message ||
-                'Paystack could not initialize the mobile money payment.',
-            );
+            throw new Error(response.data?.message || 'Paystack could not initialize the mobile money payment.');
         }
 
-        const data = response.data?.data ?? {};
-
-        return {
-            reference: String(data.reference ?? reference),
-            status: String(data.status ?? 'pending'),
-            displayText: String(
-                data.display_text ??
-                'Please approve the payment prompt on your phone.',
-            ),
-            raw: response.data,
-        };
+        return chargeResult(response.data, reference);
     } catch (error) {
-        const message = getPaystackError(
-            error,
-            'Failed to initialize mobile money payment.',
-        );
-
+        const message = getPaystackError(error, 'Failed to initialize mobile money payment.');
         console.error('Paystack Mobile Money Initialization Error:', {
             message,
-            response: axios.isAxiosError(error)
-                ? error.response?.data
-                : undefined,
-            status: axios.isAxiosError(error)
-                ? error.response?.status
-                : undefined,
+            response: axios.isAxiosError(error) ? error.response?.data : undefined,
+            status: axios.isAxiosError(error) ? error.response?.status : undefined,
         });
-
         throw new Error(message);
     }
 }
 
-/* ==========================================================================
- * SUBMIT OTP
- * ========================================================================== */
-
-export async function submitOtp(params: {
+async function submitChargeAuthorization(params: {
     reference: string;
-    otp: string;
+    value: string;
+    type: PaystackAuthorizationType;
 }): Promise<PaystackChargeResult> {
-    const { reference, otp } = params;
+    const { reference, value, type } = params;
+    if (!reference?.trim()) throw new Error('Reference is required.');
+    if (!value?.trim()) throw new Error(`${type.toUpperCase()} is required.`);
 
-    if (!reference || !reference.trim()) {
-        throw new Error('Reference is required.');
-    }
-
-    if (!otp || !otp.trim()) {
-        throw new Error('OTP is required.');
-    }
+    const endpoint = type === 'pin' ? 'submit_pin' : 'submit_otp';
+    const field = type === 'pin' ? 'pin' : 'otp';
 
     try {
         const response = await axios.post(
-            `${PAYSTACK_BASE_URL}/charge/submit_otp`,
-            {
-                reference: reference.trim(),
-                otp: otp.trim(),
-            },
+            `${PAYSTACK_BASE_URL}/charge/${endpoint}`,
+            { reference: reference.trim(), [field]: value.trim() },
             {
                 headers: {
                     Authorization: `Bearer ${getSecretKey()}`,
@@ -229,80 +159,42 @@ export async function submitOtp(params: {
         );
 
         if (!response.data?.status) {
-            throw new Error(
-                response.data?.message || 'Paystack could not process the OTP.',
-            );
+            throw new Error(response.data?.message || `Paystack could not process the ${type.toUpperCase()}.`);
         }
-
-        const data = response.data?.data ?? {};
-
-        return {
-            reference: String(data.reference ?? reference),
-            status: String(data.status ?? 'pending'),
-            displayText: String(
-                data.display_text ??
-                'OTP submitted. Waiting for confirmation.',
-            ),
-            raw: response.data,
-        };
+        return chargeResult(response.data, reference);
     } catch (error) {
-        const message = getPaystackError(
-            error,
-            'Failed to submit OTP.',
-        );
-
-        console.error('Paystack OTP Error:', {
+        const message = getPaystackError(error, `Failed to submit ${type.toUpperCase()}.`);
+        console.error(`Paystack ${type.toUpperCase()} Error:`, {
             message,
-            response: axios.isAxiosError(error)
-                ? axiosErrorResponse(error)
-                : undefined,
+            response: axios.isAxiosError(error) ? error.response?.data : undefined,
         });
-
         throw new Error(message);
     }
 }
 
-function axiosErrorResponse(error: unknown): unknown {
-    if (axios.isAxiosError(error)) {
-        return error.response?.data;
-    }
-
-    return undefined;
+export function submitOtp(params: { reference: string; otp: string }): Promise<PaystackChargeResult> {
+    return submitChargeAuthorization({ reference: params.reference, value: params.otp, type: 'otp' });
 }
 
-/* ==========================================================================
- * VERIFY TRANSACTION
- * ========================================================================== */
+export function submitPin(params: { reference: string; pin: string }): Promise<PaystackChargeResult> {
+    return submitChargeAuthorization({ reference: params.reference, value: params.pin, type: 'pin' });
+}
 
-export async function verifyTransaction(
-    reference: string,
-): Promise<PaystackVerifyResult> {
-    if (!reference || !reference.trim()) {
-        throw new Error('Reference is required.');
-    }
-
+export async function verifyTransaction(reference: string): Promise<PaystackVerifyResult> {
+    if (!reference?.trim()) throw new Error('Reference is required.');
     try {
         const response = await axios.get(
-            `${PAYSTACK_BASE_URL}/transaction/verify/${encodeURIComponent(
-                reference.trim(),
-            )}`,
+            `${PAYSTACK_BASE_URL}/transaction/verify/${encodeURIComponent(reference.trim())}`,
             {
-                headers: {
-                    Authorization: `Bearer ${getSecretKey()}`,
-                },
+                headers: { Authorization: `Bearer ${getSecretKey()}` },
                 timeout: 30000,
             },
         );
-
         if (!response.data?.status) {
-            throw new Error(
-                response.data?.message || 'Transaction verification failed.',
-            );
+            throw new Error(response.data?.message || 'Transaction verification failed.');
         }
-
         const data = response.data?.data ?? {};
         const amountPesewas = Number(data.amount) || 0;
-
         return {
             reference: String(data.reference ?? reference),
             status: String(data.status ?? 'pending'),
@@ -314,39 +206,20 @@ export async function verifyTransaction(
             raw: response.data,
         };
     } catch (error) {
-        const message = getPaystackError(
-            error,
-            'Failed to verify transaction.',
-        );
-
+        const message = getPaystackError(error, 'Failed to verify transaction.');
         console.error('Paystack Verification Error:', {
             message,
-            response: axiosErrorResponse(error),
+            response: axios.isAxiosError(error) ? error.response?.data : undefined,
         });
-
         throw new Error(message);
     }
 }
 
-/* ==========================================================================
- * WEBHOOK SIGNATURE VERIFICATION
- * ========================================================================== */
-
-export function verifyWebhookSignature(
-    rawBody: Buffer | string,
-    signature: string | undefined,
-): boolean {
+export function verifyWebhookSignature(rawBody: Buffer | string, signature: string | undefined): boolean {
     if (!signature) return false;
-
-    const hash = crypto
-        .createHmac('sha512', getSecretKey())
-        .update(rawBody)
-        .digest('hex');
-
+    const hash = crypto.createHmac('sha512', getSecretKey()).update(rawBody).digest('hex');
     const a = Buffer.from(hash, 'utf8');
     const b = Buffer.from(signature, 'utf8');
-
     if (a.length !== b.length) return false;
-
     return crypto.timingSafeEqual(a, b);
 }
