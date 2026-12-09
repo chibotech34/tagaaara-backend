@@ -412,7 +412,6 @@ async function notifyNearbyDrivers(
               AND d.is_available = true
               AND d.status = 'approved'
               AND ft.token IS NOT NULL
-              
               AND ST_DWithin(
                     d.location::geography,
                     ST_SetSRID(
@@ -605,7 +604,6 @@ async function notifySpecificDriver(
               AND d.is_online = true
               AND d.is_available = true
               AND d.status = 'approved'
-              
             `,
             [driverId]
         );
@@ -898,7 +896,6 @@ router.post(
                         d.status,
                         d.is_online,
                         d.is_available,
-                        ,
                         EXISTS (
                             SELECT 1
                             FROM public.rides r
@@ -1528,8 +1525,7 @@ router.post(
                 `
                 SELECT
                     d.id, d.uid, d.full_name, d.status,
-                    d.is_online, d.is_available,
-                    
+                    d.is_online, d.is_available
                 FROM public.drivers d
                 WHERE d.uid = $1::text
                 LIMIT 1
