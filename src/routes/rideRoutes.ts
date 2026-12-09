@@ -812,6 +812,7 @@ router.post(
                 distance,
                 duration,
                 fare,
+                estimated_fare,
                 ride_type,
                 payment_method,
                 pickup_address,
@@ -968,13 +969,26 @@ router.post(
 
             const rideDistance = toNumber(distance, 0) ?? 0;
             const rideDuration = Math.round(toNumber(duration, 0) ?? 0);
-            const rideFare = toNumber(fare, 0) ?? 0;
 
-            if (rideDistance < 0 || rideDuration < 0 || rideFare < 0) {
+            // `fare` is the canonical client field. Accept `estimated_fare`
+            // as a compatibility fallback for older app builds, but never
+            // create a ride with a missing or zero fare.
+            const rideFare =
+                toNumber(fare, null) ?? toNumber(estimated_fare, 0) ?? 0;
+
+            if (
+                !Number.isFinite(rideDistance) ||
+                !Number.isFinite(rideDuration) ||
+                !Number.isFinite(rideFare) ||
+                rideDistance <= 0 ||
+                rideDuration <= 0 ||
+                rideFare <= 0
+            ) {
                 return res.status(400).json({
                     success: false,
+                    code: 'INVALID_RIDE_FARE_OR_ROUTE',
                     message:
-                        'Distance, duration and fare cannot be negative.',
+                        'A valid trip distance, duration and fare greater than zero are required.',
                 });
             }
 
