@@ -1596,21 +1596,35 @@ router.get(
                     .json({ success: false, message: 'Invalid ride ID.' });
             }
 
-            const actor = await resolveActor(uid);
-            if (!actor) {
-                return res
-                    .status(404)
-                    .json({ success: false, message: 'Profile not found.' });
-            }
-
+            /*
+             * Check passenger and driver ownership independently.
+             *
+             * Do not use resolveActor() here: that helper prefers a driver
+             * profile when the same Firebase UID exists in both tables.
+             * A user who is both a passenger and a driver must still be able
+             * to read a ride that belongs to their passenger profile.
+             */
             const r = await pool.query(
                 `
-                SELECT ${RIDE_SELECT_COLUMNS}
+                SELECT
+                    ${RIDE_SELECT_COLUMNS},
+                    EXISTS (
+                        SELECT 1
+                        FROM public.passengers p
+                        WHERE p.firebase_uid = $2::text
+                          AND p.id = r.passenger_id
+                    ) AS caller_is_passenger,
+                    EXISTS (
+                        SELECT 1
+                        FROM public.drivers d
+                        WHERE d.uid = $2::text
+                          AND d.id::text = r.driver_id::text
+                    ) AS caller_is_assigned_driver
                 FROM public.rides r
                 WHERE r.id = $1::integer
                 LIMIT 1
                 `,
-                [rideId]
+                [rideId, uid]
             );
 
             const rideRow = r.rows[0];
@@ -1620,17 +1634,14 @@ router.get(
                     .json({ success: false, message: 'Ride not found.' });
             }
 
-            const isPassenger =
-                actor.role === 'passenger' &&
-                Number(rideRow.passenger_id) === actor.id;
+            const isPassenger = rideRow.caller_is_passenger === true;
             const isAssignedDriver =
-                actor.role === 'driver' &&
-                rideRow.driver_id !== null &&
-                String(rideRow.driver_id) === String(actor.id);
+                rideRow.caller_is_assigned_driver === true;
 
             if (!isPassenger && !isAssignedDriver) {
                 return res.status(403).json({
                     success: false,
+                    code: 'RIDE_ACCESS_DENIED',
                     message: 'You do not have access to this ride.',
                 });
             }
@@ -1646,7 +1657,6 @@ router.get(
         }
     }
 );
-
 /* =========================================================================
  * =========================  ACCEPT RIDE  =================================
  * =========================================================================
