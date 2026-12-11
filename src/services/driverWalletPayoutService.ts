@@ -216,15 +216,19 @@ export async function processDriverWithdrawal(params: {
             withdrawal: current.rows[0],
         };
     } catch (error) {
-        const isDefinitiveRejection = error instanceof PaystackApiError &&
-            error.statusCode != null && error.statusCode >= 400 && error.statusCode < 500 &&
-            error.statusCode !== 408 && error.statusCode !== 429;
+        const payoutError = error instanceof PaystackApiError ? error : null;
+        const statusCode = payoutError?.statusCode ?? null;
+        const isDefinitiveRejection =
+            statusCode !== null &&
+            statusCode >= 400 &&
+            statusCode < 500 &&
+            statusCode !== 408 &&
+            statusCode !== 429;
 
         if (isDefinitiveRejection) {
-            await finalizeDriverWithdrawal(withdrawalReference, 'failed', {
-                message: error instanceof Error ? error.message : 'Paystack rejected the transfer.',
-            });
-            return { success: false, message: error instanceof Error ? error.message : 'Paystack rejected the transfer.' };
+            const message = payoutError?.message || 'Paystack rejected the transfer.';
+            await finalizeDriverWithdrawal(withdrawalReference, 'failed', { message });
+            return { success: false, message };
         }
 
         // Network timeout / 5xx: do not refund or submit another transfer. The

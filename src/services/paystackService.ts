@@ -15,6 +15,30 @@ function getSecretKey(): string {
 export type PaystackProvider = 'mtn' | 'vod' | 'atl';
 export type PaystackAuthorizationType = 'otp' | 'pin';
 
+/**
+ * Paystack HTTP/API error. A null status means the request outcome is unknown
+ * (for example, a network timeout), so callers must not assume the transfer
+ * was rejected or refund reserved wallet funds.
+ */
+export class PaystackApiError extends Error {
+    readonly statusCode: number | null;
+
+    constructor(message: string, statusCode: number | null = null) {
+        super(message);
+        this.name = 'PaystackApiError';
+        this.statusCode = statusCode;
+        Object.setPrototypeOf(this, new.target.prototype);
+    }
+}
+
+function asPaystackApiError(error: unknown, fallback: string): PaystackApiError {
+    if (error instanceof PaystackApiError) return error;
+    const statusCode = axios.isAxiosError(error)
+        ? (error.response?.status ?? null)
+        : null;
+    return new PaystackApiError(getPaystackError(error, fallback), statusCode);
+}
+
 export interface PaystackChargeResult {
     reference: string;
     status: string;
@@ -554,6 +578,136 @@ export async function verifyTransfer(
             response: axios.isAxiosError(error) ? error.response?.data : undefined,
         });
         throw new Error(message);
+    }
+}
+
+/**
+ * Create or retrieve a Paystack transfer recipient for a Ghana Mobile Money
+ * account. Paystack expects provider bank codes MTN, VOD, or ATL.
+ */
+export async function createMobileMoneyRecipient(params: {
+    name: string;
+    accountNumber: string;
+    provider: PaystackProvider;
+    email?: string;
+}): Promise<{ recipientCode: string; raw: Record<string, unknown> }> {
+    const name = String(params.name ?? '').trim();
+    const accountNumber = String(params.accountNumber ?? '').replace(/[\\s-]/g, '');
+    const provider = params.provider;
+
+    if (!name) throw new Error('Recipient account name is required.');
+    if (!/^0\\d{9}$/.test(accountNumber)) {
+        throw new Error('A valid Ghana Mobile Money number is required.');
+    }
+
+    const bankCode: Record<PaystackProvider, string> = {
+        mtn: 'MTN',
+        vod: 'VOD',
+        atl: 'ATL',
+    };
+
+    try {
+        const response = await axios.post(
+            `${PAYSTACK_BASE_URL}/transferrecipient`,
+            {
+                type: 'mobile_money',
+                name,
+                account_number: accountNumber,
+                bank_code: bankCode[provider],
+                currency: 'GHS',
+            },
+            {
+                headers: {
+                    Authorization: `Bearer ${getSecretKey()}`,
+                    'Content-Type': 'application/json',
+                },
+                timeout: 30000,
+            },
+        );
+
+        if (response.data?.status !== true) {
+            throw new Error(response.data?.message || 'Paystack could not create the Mobile Money recipient.');
+        }
+
+        const data = response.data?.data ?? {};
+        const recipientCode = String(data.recipient_code ?? '').trim();
+        if (!recipientCode) {
+            throw new Error('Paystack did not return a recipient code.');
+        }
+
+        return { recipientCode, raw: response.data };
+    } catch (error) {
+        throw asPaystackApiError(error, 'Failed to create Paystack Mobile Money recipient.');
+    }
+}
+
+/**
+ * Initiate a GHS payout from the merchant's Paystack balance to a previously
+ * created Mobile Money recipient. A successful API response can still have
+ * transfer status "pending"; callers must verify/finalize asynchronously.
+ */
+export async function initiateMobileMoneyTransfer(params: {
+    amountGHS: number;
+    recipientCode: string;
+    reference: string;
+    reason: string;
+}): Promise<{
+    reference: string;
+    transferCode: string;
+    status: string;
+    raw: Record<string, unknown>;
+}> {
+    const amountGHS = Number(params.amountGHS);
+    const recipientCode = String(params.recipientCode ?? '').trim();
+    const reference = String(params.reference ?? '').trim();
+    const reason = String(params.reason ?? '').trim();
+
+    if (!Number.isFinite(amountGHS) || amountGHS <= 0) {
+        throw new Error('Transfer amount must be a positive number.');
+    }
+    if (!recipientCode) throw new Error('Paystack recipient code is required.');
+    if (!reference) throw new Error('Transfer reference is required.');
+
+    try {
+        const response = await axios.post(
+            `${PAYSTACK_BASE_URL}/transfer`,
+            {
+                source: 'balance',
+                amount: toPesewas(amountGHS),
+                currency: 'GHS',
+                reference,
+                recipient: recipientCode,
+                reason: reason || 'Tegaara driver wallet withdrawal',
+            },
+            {
+                headers: {
+                    Authorization: `Bearer ${getSecretKey()}`,
+                    'Content-Type': 'application/json',
+                },
+                timeout: 30000,
+            },
+        );
+
+        if (response.data?.status !== true) {
+            throw new Error(response.data?.message || 'Paystack could not initiate the Mobile Money transfer.');
+        }
+
+        const data = response.data?.data ?? {};
+        const returnedReference = String(data.reference ?? reference).trim();
+        const status = String(data.status ?? 'pending').toLowerCase();
+
+        if (!returnedReference) {
+            throw new Error('Paystack did not return a transfer reference.');
+        }
+
+        return {
+            reference: returnedReference,
+            transferCode: String(data.transfer_code ?? ''),
+            status,
+            raw: response.data,
+        };
+    } catch (error) {
+        throw asPaystackApiError(error, 'Failed to initiate Paystack Mobile Money transfer.');
     }
 }
 
