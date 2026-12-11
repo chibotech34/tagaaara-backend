@@ -1,6 +1,7 @@
 
 import { Router, Response } from 'express';
 import axios from 'axios';
+import { dispatchPaidRide } from './rideRoutes';
 import pool from '../config/database';
 import {
   verifyFirebaseToken,
@@ -178,8 +179,9 @@ async function loadOwnedRide(
     return { error: 'FORBIDDEN' };
   }
 
-  // All electronic payments are collected only after the ride is completed.
-  if (String(ride.status) !== 'completed') {
+  // Payments may be collected for a newly requested ride (before dispatch)
+  // or for a legacy completed ride using the older post-trip payment flow.
+  if (!['requested', 'completed'].includes(String(ride.status))) {
     return { error: 'RIDE_NOT_COMPLETED' };
   }
 
@@ -387,7 +389,7 @@ router.post(
         });
       }
 
-      if (String(ride.status) !== 'completed') {
+      if (!['requested', 'completed'].includes(String(ride.status))) {
         await client.query('ROLLBACK');
         return sendRideError(res, 'RIDE_NOT_COMPLETED');
       }
@@ -429,8 +431,10 @@ router.post(
           amount: Number(pending.amount),
           status: pending.provider_response?.providerStatus || 'pending',
           paymentStatus: 'pending',
-          displayText: pending.provider_response?.displayText ||
+          displayText: pending.provider_response?.data?.display_text ||
+            pending.provider_response?.displayText ||
             'A payment request already exists. Approve the prompt on your phone and check its status.',
+          authorizationType: pending.provider_response?.data?.authorization?.type || null,
         });
       }
 
@@ -466,6 +470,7 @@ router.post(
       let channel: string;
       let paymentStatus = 'pending';
       let displayText = '';
+      let authorizationType: string | null = null;
       let authorizationUrl: string | null = null;
       let accessCode: string | null = null;
       let providerResponse: Record<string, unknown>;
@@ -581,6 +586,7 @@ router.post(
         displayText =
           charge.displayText ||
           'Please approve the payment prompt on your phone.';
+        authorizationType = charge.authorizationType;
 
         providerResponse = charge.raw;
       }
@@ -653,6 +659,7 @@ router.post(
         reference,
         status: paymentStatus,
         displayText,
+        authorizationType,
         authorizationUrl,
         accessCode,
         amount: fare,
@@ -857,7 +864,7 @@ router.post(
         });
       }
 
-      if (String(row.status) !== 'completed') {
+      if (!['requested', 'completed'].includes(String(row.status))) {
         await client.query('ROLLBACK');
 
         return res.status(409).json({
@@ -869,6 +876,11 @@ router.post(
 
       if (row.payment_status === 'paid') {
         await client.query('COMMIT');
+        if (String(row.status) === 'requested') {
+          await dispatchPaidRide(id).catch((dispatchError) =>
+            console.error('Retrying paid ride dispatch failed:', dispatchError)
+          );
+        }
 
         return res.json({
           success: true,
@@ -968,6 +980,12 @@ router.post(
       );
 
       await client.query('COMMIT');
+
+      if (String(row.status) === 'requested') {
+        await dispatchPaidRide(id).catch((dispatchError) =>
+          console.error('Paid ride dispatch failed; driver polling can still recover:', dispatchError)
+        );
+      }
 
       console.log('Ride payment verified successfully:', {
         rideId: id,

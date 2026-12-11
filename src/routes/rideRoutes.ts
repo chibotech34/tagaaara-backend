@@ -378,7 +378,7 @@ async function sendFcmNotification(
 |--------------------------------------------------------------------------
 */
 
-async function notifyNearbyDrivers(
+export async function notifyNearbyDrivers(
     rideId: number,
     pickupLat: number,
     pickupLng: number,
@@ -566,7 +566,7 @@ async function notifyNearbyDrivers(
 | and the notification send.
 |
 */
-async function notifySpecificDriver(
+export async function notifySpecificDriver(
     driverId: number,
     rideId: number,
     pickupLat: number,
@@ -678,6 +678,97 @@ async function notifySpecificDriver(
             `❌ Error notifying specific driver ${driverId} for ride ${rideId}:`,
             error
         );
+    }
+}
+
+/**
+ * Dispatch a ride only after the payment route has committed payment_status=paid.
+ * The existing driver_notifications row is used as an idempotency guard so
+ * repeated Paystack verify calls do not repeatedly notify drivers.
+ */
+export async function dispatchPaidRide(rideId: number): Promise<void> {
+    const client = await pool.connect();
+    try {
+        await client.query('BEGIN');
+        // Serialize concurrent verify retries for this ride.
+        await client.query('SELECT pg_advisory_xact_lock(812345, $1::integer)', [rideId]);
+        const rideResult = await client.query(
+            `SELECT r.id, r.driver_id, r.payment_method, r.payment_status,
+                    r.status, r.fare, r.ride_type, r.pickup_address,
+                    r.destination_address,
+                    ST_Y(r.pickup::geometry) AS pickup_lat,
+                    ST_X(r.pickup::geometry) AS pickup_lng,
+                    p.full_name AS passenger_name
+               FROM public.rides r
+               JOIN public.passengers p ON p.id = r.passenger_id
+              WHERE r.id = $1
+              LIMIT 1`,
+            [rideId]
+        );
+        const ride = rideResult.rows[0];
+        if (!ride || ride.status !== 'requested' || ride.payment_status !== 'paid') {
+            await client.query('COMMIT');
+            return;
+        }
+
+        const alreadyDispatched = await client.query(
+            `SELECT 1 FROM public.driver_notifications
+              WHERE ride_id = $1 AND type = 'new_ride_request'
+              LIMIT 1`,
+            [rideId]
+        );
+        if (alreadyDispatched.rowCount) {
+            await client.query('COMMIT');
+            return;
+        }
+
+        const rideData = {
+            passenger_name: ride.passenger_name || 'Passenger',
+            pickup_address: ride.pickup_address || '',
+            destination_address: ride.destination_address || '',
+            fare: Number(ride.fare),
+            ride_type: ride.ride_type || 'standard',
+        };
+
+        if (ride.driver_id !== null && ride.driver_id !== undefined && String(ride.driver_id).trim()) {
+            const driverResult = await client.query(
+                `SELECT id, status, is_online, is_available
+                   FROM public.drivers
+                  WHERE id::text = $1 OR uid = $1
+                  LIMIT 1`,
+                [String(ride.driver_id)]
+            );
+            const selectedDriver = driverResult.rows[0];
+            if (selectedDriver && selectedDriver.status === 'approved' &&
+                selectedDriver.is_online && selectedDriver.is_available) {
+                await notifySpecificDriver(
+                    Number(selectedDriver.id), rideId,
+                    Number(ride.pickup_lat), Number(ride.pickup_lng), rideData
+                );
+            } else {
+                // A directed driver may go offline while the passenger approves
+                // the MoMo prompt. Do not strand a paid ride: release the
+                // directed assignment and broadcast to other eligible drivers.
+                await client.query(
+                    `UPDATE public.rides SET driver_id = NULL
+                      WHERE id = $1 AND status = 'requested' AND payment_status = 'paid'`,
+                    [rideId]
+                );
+                await notifyNearbyDrivers(
+                    rideId, Number(ride.pickup_lat), Number(ride.pickup_lng), rideData
+                );
+            }
+        } else {
+            await notifyNearbyDrivers(
+                rideId, Number(ride.pickup_lat), Number(ride.pickup_lng), rideData
+            );
+        }
+        await client.query('COMMIT');
+    } catch (error) {
+        await client.query('ROLLBACK').catch(() => undefined);
+        throw error;
+    } finally {
+        client.release();
     }
 }
 
@@ -949,7 +1040,7 @@ router.post(
 
             const activeRideResult = await pool.query(
                 `
-                SELECT id
+                SELECT id, payment_method, payment_status, status, fare
                 FROM public.rides
                 WHERE passenger_id = $1::integer
                   AND status IN ('requested','accepted','arrived','started')
@@ -962,8 +1053,13 @@ router.post(
             if (activeRideResult.rows.length > 0) {
                 return res.status(409).json({
                     success: false,
+                    code: 'ACTIVE_RIDE_EXISTS',
                     message: 'You already have an active ride.',
                     rideId: activeRideResult.rows[0].id,
+                    paymentMethod: activeRideResult.rows[0].payment_method,
+                    paymentStatus: activeRideResult.rows[0].payment_status,
+                    rideStatus: activeRideResult.rows[0].status,
+                    fare: Number(activeRideResult.rows[0].fare),
                 });
             }
 
@@ -1116,21 +1212,28 @@ router.post(
                 ride_type: rideType,
             };
 
-            if (requestedDriverId !== null) {
-                await notifySpecificDriver(
-                    requestedDriverId,
-                    ride.id,
-                    pickupLat,
-                    pickupLng,
-                    notificationPayload
-                );
+            // Cash rides may be dispatched immediately. Card and Mobile Money
+            // rides must remain invisible to drivers until Paystack verifies
+            // the upfront estimated-fare payment.
+            if (paymentMethod === 'cash') {
+                if (requestedDriverId !== null) {
+                    await notifySpecificDriver(
+                        requestedDriverId,
+                        ride.id,
+                        pickupLat,
+                        pickupLng,
+                        notificationPayload
+                    );
+                } else {
+                    await notifyNearbyDrivers(
+                        ride.id,
+                        pickupLat,
+                        pickupLng,
+                        notificationPayload
+                    );
+                }
             } else {
-                await notifyNearbyDrivers(
-                    ride.id,
-                    pickupLat,
-                    pickupLng,
-                    notificationPayload
-                );
+                console.log(`⏳ Ride ${ride.id} is held until electronic payment is verified.`);
             }
 
             return res.status(201).json({
@@ -1145,10 +1248,11 @@ router.post(
                     },
                 },
                 directedDriverId: requestedDriverId,
-                message:
-                    requestedDriverId !== null
+                message: paymentMethod === 'cash'
+                    ? (requestedDriverId !== null
                         ? 'Ride request sent to your selected driver.'
-                        : 'Ride request created successfully.',
+                        : 'Ride request created successfully.')
+                    : 'Ride created. Complete Mobile Money or card payment before drivers are notified.',
             });
         } catch (error: unknown) {
             console.error('❌ RIDE CREATION ERROR:', error);
@@ -1437,6 +1541,7 @@ router.get(
                     ON p.id = r.passenger_id
                 WHERE r.status = 'requested'
                   AND (r.driver_id IS NULL OR r.driver_id = $1::text)
+                  AND (r.payment_method = 'cash' OR r.payment_status = 'paid')
                   AND ST_DWithin(
                         r.pickup::geography,
                         ST_SetSRID(

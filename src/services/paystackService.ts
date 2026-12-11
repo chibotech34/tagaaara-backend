@@ -19,6 +19,7 @@ export interface PaystackChargeResult {
     reference: string;
     status: string;
     displayText: string;
+    authorizationType: PaystackAuthorizationType | null;
     raw: Record<string, unknown>;
 }
 
@@ -34,7 +35,7 @@ export interface PaystackVerifyResult {
 }
 
 export function generateReference(
-    purpose: 'topup' | 'ride' | 'withdrawal',
+    purpose: 'topup' | 'ride',
     userId: string,
 ): string {
     const suffix = crypto.randomBytes(6).toString('hex');
@@ -87,6 +88,14 @@ function chargeResult(
             data.message ??
             'Please approve the payment request on your phone.',
         ),
+        authorizationType: (() => {
+            const type = String(data.authorization?.type ?? data.authorization?.mode ?? '').toLowerCase();
+            const status = String(data.status ?? '').toLowerCase();
+            if (type === 'otp' || status === 'send_otp') return 'otp';
+            // A PIN is never collected by Tegaara. The provider must handle it
+            // in its secure network prompt/USSD flow.
+            return type === 'pin' || status === 'send_pin' ? 'pin' : null;
+        })(),
         raw: responseData,
     };
 }
@@ -407,6 +416,147 @@ export async function verifyTransaction(
     }
 }
 
+
+/**
+ * Browser checkout initialization used by the driver's wallet top-up flow.
+ * This is intentionally separate from /charge, which is used by the
+ * Mobile Money ride-payment flow.
+ */
+export interface PaystackCheckoutResult {
+    reference: string;
+    authorizationUrl: string;
+    accessCode: string;
+    raw: Record<string, unknown>;
+}
+
+export async function initializeCheckout(params: {
+    email: string;
+    amountGHS: number;
+    reference: string;
+    metadata?: Record<string, unknown>;
+}): Promise<PaystackCheckoutResult> {
+    const { email, amountGHS, reference, metadata } = params;
+
+    if (!email?.trim()) {
+        throw new Error('A valid email is required to initialize Paystack checkout.');
+    }
+    if (!Number.isFinite(amountGHS) || amountGHS <= 0) {
+        throw new Error('Amount must be a positive number.');
+    }
+    if (!reference?.trim()) {
+        throw new Error('Payment reference is required.');
+    }
+
+    try {
+        const response = await axios.post(
+            `${PAYSTACK_BASE_URL}/transaction/initialize`,
+            {
+                email: email.trim(),
+                amount: toPesewas(amountGHS),
+                currency: 'GHS',
+                reference: reference.trim(),
+                metadata: metadata ?? {},
+            },
+            {
+                headers: {
+                    Authorization: `Bearer ${getSecretKey()}`,
+                    'Content-Type': 'application/json',
+                },
+                timeout: 30000,
+            },
+        );
+
+        if (response.data?.status !== true) {
+            throw new Error(response.data?.message || 'Paystack checkout initialization failed.');
+        }
+
+        const data = response.data?.data ?? {};
+        const authorizationUrl = String(data.authorization_url ?? '').trim();
+        const accessCode = String(data.access_code ?? '').trim();
+        const returnedReference = String(data.reference ?? reference).trim();
+
+        if (!authorizationUrl || !accessCode || !returnedReference) {
+            throw new Error('Paystack returned an incomplete checkout response.');
+        }
+
+        return {
+            reference: returnedReference,
+            authorizationUrl,
+            accessCode,
+            raw: response.data,
+        };
+    } catch (error) {
+        const message = getPaystackError(error, 'Failed to initialize Paystack checkout.');
+        console.error('Paystack checkout initialization error:', {
+            reference,
+            message,
+            httpStatus: axios.isAxiosError(error) ? error.response?.status : undefined,
+            response: axios.isAxiosError(error) ? error.response?.data : undefined,
+        });
+        throw new Error(message);
+    }
+}
+
+/** Result of verifying a Paystack transfer. */
+export interface PaystackTransferVerifyResult {
+    reference: string;
+    status: string;
+    raw: Record<string, unknown>;
+}
+
+/**
+ * Verify a previously initiated Paystack transfer by its transfer reference.
+ * This is separate from verifyTransaction(), which verifies customer charges.
+ */
+export async function verifyTransfer(
+    reference: string,
+): Promise<PaystackTransferVerifyResult> {
+    const cleanReference = String(reference ?? '').trim();
+    if (!cleanReference) {
+        throw new Error('Transfer reference is required.');
+    }
+
+    try {
+        const response = await axios.get(
+            `${PAYSTACK_BASE_URL}/transfer/verify/${encodeURIComponent(cleanReference)}`,
+            {
+                headers: {
+                    Authorization: `Bearer ${getSecretKey()}`,
+                    'Content-Type': 'application/json',
+                },
+                timeout: 30000,
+            },
+        );
+
+        if (response.data?.status !== true) {
+            throw new Error(response.data?.message || 'Paystack transfer verification failed.');
+        }
+
+        const data = response.data?.data ?? {};
+        const result: PaystackTransferVerifyResult = {
+            reference: String(data.reference ?? cleanReference),
+            status: String(data.status ?? 'pending').toLowerCase(),
+            raw: response.data,
+        };
+
+        console.info('Paystack transfer verification response:', {
+            reference: result.reference,
+            status: result.status,
+        });
+
+        return result;
+    } catch (error) {
+        const message = getPaystackError(error, 'Failed to verify Paystack transfer.');
+        console.error('Paystack transfer verification error:', {
+            reference: cleanReference,
+            message,
+            httpStatus: axios.isAxiosError(error) ? error.response?.status : undefined,
+            response: axios.isAxiosError(error) ? error.response?.data : undefined,
+        });
+        throw new Error(message);
+    }
+}
+
 export function verifyWebhookSignature(
     rawBody: Buffer | string,
     signature: string | undefined,
@@ -428,162 +578,4 @@ export function verifyWebhookSignature(
     }
 
     return crypto.timingSafeEqual(a, b);
-}
-
-
-// ---------------------------------------------------------------------------
-// Driver wallet payouts (Paystack Transfers)
-// ---------------------------------------------------------------------------
-
-export class PaystackApiError extends Error {
-    constructor(
-        message: string,
-        public readonly statusCode?: number,
-        public readonly responseData?: unknown,
-    ) {
-        super(message);
-        this.name = 'PaystackApiError';
-    }
-}
-
-function transferHeaders() {
-    return {
-        Authorization: `Bearer ${getSecretKey()}`,
-        'Content-Type': 'application/json',
-    };
-}
-
-function transferApiError(error: unknown, fallback: string): PaystackApiError {
-    if (axios.isAxiosError(error)) {
-        const axiosError = error as AxiosError<any>;
-        const payload = axiosError.response?.data;
-        const message = payload?.message || payload?.data?.message || axiosError.message || fallback;
-        return new PaystackApiError(
-            String(message),
-            axiosError.response?.status,
-            payload,
-        );
-    }
-    return new PaystackApiError(error instanceof Error ? error.message : fallback);
-}
-
-export async function initializeCheckout(params: {
-    email: string;
-    amountGHS: number;
-    reference: string;
-    callbackUrl?: string;
-    metadata?: Record<string, unknown>;
-}): Promise<{ reference: string; authorizationUrl: string; accessCode: string }> {
-    try {
-        const response = await axios.post(
-            `${PAYSTACK_BASE_URL}/transaction/initialize`,
-            {
-                email: params.email,
-                amount: toPesewas(params.amountGHS),
-                currency: 'GHS',
-                reference: params.reference,
-                callback_url: params.callbackUrl || process.env.PAYSTACK_CALLBACK_URL,
-                channels: ['mobile_money', 'card'],
-                metadata: params.metadata ?? {},
-            },
-            { headers: transferHeaders(), timeout: 30000 },
-        );
-        const data = response.data?.data ?? {};
-        if (response.data?.status !== true || !data.authorization_url) {
-            throw new Error(response.data?.message || 'Paystack did not return a checkout URL.');
-        }
-        return {
-            reference: String(data.reference ?? params.reference),
-            authorizationUrl: String(data.authorization_url),
-            accessCode: String(data.access_code ?? ''),
-        };
-    } catch (error) {
-        throw transferApiError(error, 'Failed to initialize Paystack checkout.');
-    }
-}
-
-export async function createMobileMoneyRecipient(params: {
-    name: string;
-    accountNumber: string;
-    provider: PaystackProvider;
-    email?: string;
-}): Promise<{ recipientCode: string; raw: Record<string, unknown> }> {
-    try {
-        const response = await axios.post(
-            `${PAYSTACK_BASE_URL}/transferrecipient`,
-            {
-                type: 'mobile_money',
-                name: params.name,
-                account_number: params.accountNumber,
-                bank_code: params.provider.toUpperCase(),
-                currency: 'GHS',
-                ...(params.email ? { email: params.email } : {}),
-            },
-            { headers: transferHeaders(), timeout: 30000 },
-        );
-        const data = response.data?.data ?? {};
-        if (response.data?.status !== true || !data.recipient_code) {
-            throw new Error(response.data?.message || 'Paystack did not return a recipient code.');
-        }
-        return { recipientCode: String(data.recipient_code), raw: response.data };
-    } catch (error) {
-        throw transferApiError(error, 'Failed to create Paystack Mobile Money recipient.');
-    }
-}
-
-export async function initiateMobileMoneyTransfer(params: {
-    amountGHS: number;
-    recipientCode: string;
-    reference: string;
-    reason: string;
-}): Promise<{ status: string; transferCode: string | null; raw: Record<string, unknown> }> {
-    try {
-        const response = await axios.post(
-            `${PAYSTACK_BASE_URL}/transfer`,
-            {
-                source: 'balance',
-                amount: toPesewas(params.amountGHS),
-                recipient: params.recipientCode,
-                reference: params.reference,
-                reason: params.reason.slice(0, 100),
-                currency: 'GHS',
-            },
-            { headers: transferHeaders(), timeout: 45000 },
-        );
-        const data = response.data?.data ?? {};
-        if (response.data?.status !== true) {
-            throw new Error(response.data?.message || 'Paystack rejected the transfer request.');
-        }
-        return {
-            status: String(data.status ?? 'pending').toLowerCase(),
-            transferCode: data.transfer_code ? String(data.transfer_code) : null,
-            raw: response.data,
-        };
-    } catch (error) {
-        throw transferApiError(error, 'Failed to initiate Paystack transfer.');
-    }
-}
-
-export async function verifyTransfer(reference: string): Promise<{
-    status: string;
-    transferCode: string | null;
-    raw: Record<string, unknown>;
-}> {
-    try {
-        const response = await axios.get(
-            `${PAYSTACK_BASE_URL}/transfer/verify/${encodeURIComponent(reference)}`,
-            { headers: transferHeaders(), timeout: 30000 },
-        );
-        if (response.data?.status !== true) {
-            throw new Error(response.data?.message || 'Paystack transfer verification failed.');
-        }
-        const data = response.data?.data ?? {};
-        return {
-            status: String(data.status ?? 'pending').toLowerCase(),
-            transferCode: data.transfer_code ? String(data.transfer_code) : null,
-            raw: response.data,
-        };
-    } catch (error) {
-        throw transferApiError(error, 'Failed to verify Paystack transfer.');
-    }
 }
