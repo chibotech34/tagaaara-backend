@@ -893,14 +893,6 @@ router.post(
                         d.is_available,
                         EXISTS (
                             SELECT 1
-                            FROM public.driver_subscriptions ds
-                            WHERE ds.driver_id = d.id
-                              AND ds.status IN ('active', 'trial')
-                              AND ds.starts_at <= NOW()
-                              AND ds.expires_at > NOW()
-                        ) AS has_active_subscription,
-                        EXISTS (
-                            SELECT 1
                             FROM public.rides r
                             WHERE r.driver_id = d.id::text
                               AND r.status IN ('accepted','arrived','started')
@@ -948,16 +940,6 @@ router.post(
                         code: 'DRIVER_BUSY',
                         message:
                             'The selected driver is busy on another ride. ' +
-                            'Please choose another driver.',
-                    });
-                }
-
-                if (!targetDriver.has_active_subscription) {
-                    return res.status(400).json({
-                        success: false,
-                        code: 'DRIVER_NO_SUBSCRIPTION',
-                        message:
-                            'The selected driver cannot accept rides right now. ' +
                             'Please choose another driver.',
                     });
                 }
@@ -1430,15 +1412,7 @@ router.post(
                 `
                 SELECT
                     d.id, d.uid, d.full_name, d.status,
-                    d.is_online, d.is_available,
-                    EXISTS (
-                        SELECT 1
-                        FROM public.driver_subscriptions ds
-                        WHERE ds.driver_id = d.id
-                          AND ds.status IN ('active', 'trial')
-                          AND ds.starts_at <= NOW()
-                          AND ds.expires_at > NOW()
-                    ) AS has_active_subscription
+                    d.is_online, d.is_available
                 FROM public.drivers d
                 WHERE d.uid = $1::text
                 LIMIT 1
@@ -1467,15 +1441,6 @@ router.post(
                     success: false,
                     code: 'DRIVER_OFFLINE',
                     message: 'Go online before accepting rides.',
-                });
-            }
-
-            if (!driver.has_active_subscription) {
-                return res.status(403).json({
-                    success: false,
-                    code: 'DRIVER_NO_SUBSCRIPTION',
-                    message:
-                        'An active subscription is required to accept rides.',
                 });
             }
 
