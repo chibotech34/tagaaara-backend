@@ -391,14 +391,6 @@ async function notifyNearbyDrivers(
               AND d.is_available = true
               AND d.status = 'approved'
               AND ft.token IS NOT NULL
-              AND EXISTS (
-                    SELECT 1
-                    FROM public.driver_subscriptions ds
-                    WHERE ds.driver_id = d.id
-                      AND ds.status IN ('active', 'trial')
-                      AND ds.starts_at <= NOW()
-                      AND ds.expires_at > NOW()
-              )
               AND ST_DWithin(
                     d.location::geography,
                     ST_SetSRID(
@@ -423,7 +415,7 @@ async function notifyNearbyDrivers(
 
         if (tokens.length === 0) {
             console.log(
-                `ℹ️ No nearby subscribed drivers with FCM tokens for ride ${rideId}`
+                `ℹ️ No nearby eligible drivers with FCM tokens for ride ${rideId}`
             );
             return;
         }
@@ -554,7 +546,7 @@ async function notifyNearbyDrivers(
 | since the passenger last saw them on the map).
 |
 | Safety checks are still enforced (approved / online / available /
-| active subscription) — defence-in-depth against race conditions where
+| availability) — defence-in-depth against race conditions where
 | the driver toggled state between the pre-insert availability check
 | and the notification send.
 |
@@ -591,14 +583,6 @@ async function notifySpecificDriver(
               AND d.is_online = true
               AND d.is_available = true
               AND d.status = 'approved'
-              AND EXISTS (
-                    SELECT 1
-                    FROM public.driver_subscriptions ds
-                    WHERE ds.driver_id = d.id
-                      AND ds.status IN ('active', 'trial')
-                      AND ds.starts_at <= NOW()
-                      AND ds.expires_at > NOW()
-              )
             `,
             [driverId]
         );
@@ -814,7 +798,6 @@ router.post(
                 duration,
                 fare,
                 ride_type,
-                payment_method,
                 pickup_address,
                 destination_address,
                 driver_id, // ⬅ optional: driver the passenger tapped
@@ -984,24 +967,9 @@ router.post(
                     ? ride_type.trim()
                     : 'standard';
 
-            const allowedPaymentMethods = [
-                'cash',
-                'mtn_momo',
-                'telecel_cash',
-                'airteltigo_money',
-                'card',
-            ];
-            const paymentMethod =
-                typeof payment_method === 'string' && payment_method.trim()
-                    ? payment_method.trim().toLowerCase()
-                    : 'cash';
-            if (!allowedPaymentMethods.includes(paymentMethod)) {
-                return res.status(400).json({
-                    success: false,
-                    message: 'Unsupported payment method.',
-                    allowedPaymentMethods,
-                });
-            }
+            // Payment is deliberately deferred until the ride is completed.
+            // Ignore any legacy payment_method sent by older app versions.
+            const paymentMethod: string | null = null;
 
             const insertResult = await pool.query(
                 `
@@ -1164,8 +1132,7 @@ router.post(
  * =========================================================================
  * Returns the caller's current active ride, or `{ ride: null }` if none.
  * A driver sees only rides already assigned to them (accepted/arrived/
- * started); pending requests are surfaced through driver_notifications
- * and the ride-details endpoint by id.
+ * started); pending requests are returned by GET /rides/pending.
  */
 router.get(
     '/rides/current',
@@ -1220,11 +1187,123 @@ router.get(
                 success: true,
                 ride: rideRow ? mapRideRow(rideRow) : null,
             });
-        } catch (error) {
-            console.error('❌ GET /rides/current error:', error);
+        } catch (error: any) {
+            console.error('❌ GET /rides/current error:', {
+                message: error?.message,
+                code: error?.code,
+                detail: error?.detail,
+                hint: error?.hint,
+                stack: error?.stack,
+            });
             return res.status(500).json({
                 success: false,
                 message: 'Failed to fetch current ride.',
+                code: error?.code ?? 'CURRENT_RIDE_FETCH_FAILED',
+            });
+        }
+    }
+);
+
+/* =========================================================================
+ * ========================  PENDING RIDES FOR DRIVER  =====================
+ * =========================================================================
+ * Driver dispatch queue. The authenticated Firebase UID determines the
+ * driver; the client-supplied driverId is not trusted for authorization.
+ */
+router.get(
+    '/rides/pending',
+    verifyFirebaseToken,
+    async (req: AuthenticatedRequest, res: Response) => {
+        try {
+            const uid = getAuthenticatedUid(req);
+            if (!uid) {
+                return res.status(401).json({
+                    success: false,
+                    message: 'Unauthenticated.',
+                });
+            }
+
+            const driverResult = await pool.query(
+                `SELECT id, status, is_online, is_available
+                   FROM public.drivers
+                  WHERE uid = $1::text
+                  LIMIT 1`,
+                [uid]
+            );
+
+            if (driverResult.rows.length === 0) {
+                return res.status(404).json({
+                    success: false,
+                    message: 'Driver profile not found.',
+                });
+            }
+
+            const driver = driverResult.rows[0];
+            if (driver.status !== 'approved') {
+                return res.status(403).json({
+                    success: false,
+                    code: 'DRIVER_NOT_APPROVED',
+                    message: 'Your driver account is not approved.',
+                });
+            }
+            if (!driver.is_online || !driver.is_available) {
+                return res.status(200).json({ success: true, rides: [] });
+            }
+
+            const lat = toNumber(req.query.lat, null);
+            const lng = toNumber(req.query.lng, null);
+            const hasCoordinates =
+                lat !== null && lng !== null &&
+                lat >= -90 && lat <= 90 && lng >= -180 && lng <= 180;
+            const radiusKm = Math.min(
+                Math.max(toNumber(req.query.radiusKm, 10) ?? 10, 1),
+                50
+            );
+            const radiusMeters = radiusKm * 1000;
+
+            const result = await pool.query(
+                `SELECT ${RIDE_SELECT_COLUMNS}
+                   FROM public.rides r
+                  WHERE r.status = 'requested'
+                    AND (r.driver_id IS NULL OR r.driver_id = $1::text)
+                    AND (
+                        $2::boolean = false
+                        OR ST_DWithin(
+                            r.pickup::geography,
+                            ST_SetSRID(
+                                ST_MakePoint($3::double precision, $4::double precision),
+                                4326
+                            )::geography,
+                            $5::double precision
+                        )
+                    )
+                  ORDER BY r.requested_at ASC
+                  LIMIT 100`,
+                [
+                    String(driver.id),
+                    hasCoordinates,
+                    hasCoordinates ? lng : 0,
+                    hasCoordinates ? lat : 0,
+                    radiusMeters,
+                ]
+            );
+
+            return res.status(200).json({
+                success: true,
+                rides: result.rows.map(mapRideRow),
+            });
+        } catch (error: any) {
+            console.error('❌ GET /rides/pending error:', {
+                message: error?.message,
+                code: error?.code,
+                detail: error?.detail,
+                hint: error?.hint,
+                stack: error?.stack,
+            });
+            return res.status(500).json({
+                success: false,
+                code: error?.code ?? 'PENDING_RIDES_FETCH_FAILED',
+                message: 'Failed to fetch pending ride requests.',
             });
         }
     }
@@ -1844,16 +1923,8 @@ router.post(
                     status = 'completed',
                     completed_at = NOW(),
                     updated_at = NOW(),
-                    payment_status =
-                        CASE
-                            WHEN payment_method = 'cash' THEN 'paid'
-                            ELSE payment_status
-                        END,
-                    paid_at =
-                        CASE
-                            WHEN payment_method = 'cash' THEN NOW()
-                            ELSE paid_at
-                        END,
+                    payment_status = 'pending',
+                    paid_at = NULL,
                     driver_earnings = COALESCE(
                         driver_earnings,
                         CASE

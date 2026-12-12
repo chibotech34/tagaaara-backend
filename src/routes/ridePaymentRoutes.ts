@@ -69,29 +69,32 @@ function isMobileMoneyMethod(
   ].includes(method);
 }
 
-function paystackFailureMessage(raw: any): { code: string; message: string } {
-  const data = raw?.data?.data ?? raw?.data ?? {};
-  const gatewayMessage = String(
-    data?.gateway_response || data?.message || raw?.message || '',
-  ).trim();
-  const normalized = gatewayMessage.toUpperCase();
+function paystackFailureMessage(error: any): {
+  code: string;
+  message: string;
+  status: number;
+} {
+  const raw = [
+    error?.response?.data?.message,
+    error?.response?.data?.data?.message,
+    error?.message,
+    JSON.stringify(error?.response?.data || {}),
+  ].filter(Boolean).join(' ').toLowerCase();
 
   if (
-    normalized.includes('LOW_BALANCE') ||
-    normalized.includes('INSUFFICIENT') ||
-    normalized.includes('PAYEE_LIMIT') ||
-    normalized.includes('NOT_ALLOWED')
+    /low_balance|insufficient|payee_limit|limit_reached|not_allowed/.test(raw)
   ) {
     return {
       code: 'INSUFFICIENT_BALANCE_OR_LIMIT',
-      message:
-        'Insufficient balance or transaction limit reached. Please fund your Mobile Money wallet, check your wallet limits, or try another payment method.',
+      message: 'Payment could not be completed. Please check your Mobile Money balance and transaction limit, then try again.',
+      status: 402,
     };
   }
 
   return {
-    code: 'PAYMENT_FAILED',
-    message: gatewayMessage || 'Your payment could not be completed. Please try again or use another payment method.',
+    code: 'PAYMENT_INITIALIZATION_FAILED',
+    message: error?.response?.data?.message || error?.message || 'Could not initialize payment.',
+    status: 502,
   };
 }
 
@@ -181,10 +184,7 @@ async function loadOwnedRide(
     return { error: 'FORBIDDEN' };
   }
 
-  // All payment methods are charged/confirmed only after the driver
-  // completes the ride. Booking and active ride states must never be charged.
-  const rideStatus = String(ride.status || '').trim().toLowerCase();
-  if (rideStatus !== 'completed') {
+  if (ride.status !== 'completed') {
     return { error: 'RIDE_NOT_COMPLETED' };
   }
 
@@ -252,27 +252,34 @@ router.post(
         });
       }
 
-      // The passenger chooses cash after completion. Older rides may still
-      // contain a previous/default method, so the final confirmation sets it.
+      if (ride.payment_method && ride.payment_method !== 'cash') {
+        await client.query('ROLLBACK');
 
-      // Do not allow cash confirmation if a pending electronic
-      // payment transaction exists for this ride.
-      const pendingPayment = await client.query(
-        `SELECT id
+        return res.status(409).json({
+          success: false,
+          code: 'NOT_CASH_PAYMENT',
+          message: 'This ride is not configured for cash payment.',
+        });
+      }
+
+      // Cash must not be confirmed while an electronic payment is
+      // pending or after one has already succeeded.
+      const electronicPayment = await client.query(
+        `SELECT id, status
            FROM public.ride_payment_transactions
           WHERE ride_id = $1
-            AND status = 'pending'
+            AND status IN ('pending', 'success')
           LIMIT 1`,
         [id],
       );
 
-      if (pendingPayment.rowCount) {
+      if (electronicPayment.rowCount) {
         await client.query('ROLLBACK');
 
         return res.status(409).json({
           success: false,
           code: 'PAYMENT_ALREADY_INITIALIZED',
-          message: 'An electronic payment is already awaiting confirmation.',
+          message: 'An electronic payment has already been started or completed for this ride. Please verify it instead of confirming cash.',
         });
       }
 
@@ -356,11 +363,12 @@ router.post(
     }
 
     const client = await pool.connect();
+    let paymentReference: string | null = null;
+    let attemptedMethod: string | null = null;
 
     try {
       await client.query('BEGIN');
 
-      // Payment can only be initialized after the ride has been completed.
       const owned = await loadOwnedRide(client, id, uid);
 
       if ('error' in owned) {
@@ -377,6 +385,27 @@ router.post(
           success: true,
           alreadyPaid: true,
           paymentStatus: 'paid',
+        });
+      }
+
+      const existingElectronic = await client.query(
+        `SELECT id, reference, status, payment_method
+           FROM public.ride_payment_transactions
+          WHERE ride_id = $1
+            AND status IN ('pending', 'success')
+          ORDER BY created_at DESC
+          LIMIT 1`,
+        [id],
+      );
+
+      if (existingElectronic.rowCount) {
+        await client.query('ROLLBACK');
+        return res.status(409).json({
+          success: false,
+          code: 'PAYMENT_ALREADY_INITIALIZED',
+          message: 'A payment attempt is already pending or completed. Verify the existing payment before starting another.',
+          reference: existingElectronic.rows[0].reference,
+          paymentStatus: existingElectronic.rows[0].status,
         });
       }
 
@@ -407,6 +436,8 @@ router.post(
       }
 
       const reference = generateReference('ride', uid);
+      paymentReference = reference;
+      attemptedMethod = requestedMethod;
 
       let paymentMethod: PaymentMethod;
       let channel: string;
@@ -529,15 +560,6 @@ router.post(
           'Please approve the payment prompt on your phone.';
 
         providerResponse = charge.raw;
-
-        // Paystack may return HTTP/API success while the actual charge
-        // status inside data is already 'failed'. Detect that immediately.
-        const chargeStatus = String(charge.status || 'pending').toLowerCase();
-        if (chargeStatus === 'failed' || chargeStatus === 'reversed') {
-          const failure = paystackFailureMessage(charge.raw);
-          paymentStatus = 'failed';
-          displayText = failure.message;
-        }
       }
 
       /* ------------------------------------------------------------------
@@ -567,7 +589,9 @@ router.post(
           channel,
           paymentMethod,
           fare,
-          paymentStatus,
+          ['failed', 'abandoned', 'reversed'].includes(String(paymentStatus).toLowerCase())
+            ? 'failed'
+            : 'pending',
           authorizationUrl,
           accessCode,
           JSON.stringify(providerResponse),
@@ -586,27 +610,27 @@ router.post(
 
       await client.query('COMMIT');
 
+      if (['failed', 'abandoned', 'reversed'].includes(String(paymentStatus).toLowerCase())) {
+        const failure = paystackFailureMessage({
+          message: displayText || 'The payment provider declined the transaction.',
+          response: { data: providerResponse },
+        });
+        return res.status(failure.status).json({
+          success: false,
+          code: failure.code,
+          message: failure.message,
+          reference,
+          paymentStatus: 'failed',
+          displayText,
+        });
+      }
+
       console.log('Ride payment initialized:', {
         rideId: id,
         reference,
         paymentMethod,
         status: paymentStatus,
       });
-
-      if (paymentStatus === 'failed') {
-        const failure = paystackFailureMessage(providerResponse);
-        return res.status(402).json({
-          success: false,
-          code: failure.code,
-          message: failure.message,
-          reference,
-          status: 'failed',
-          paymentStatus: 'failed',
-          amount: fare,
-          currency: 'GHS',
-          paymentMethod,
-        });
-      }
 
       return res.status(200).json({
         success: true,
@@ -618,7 +642,7 @@ router.post(
         amount: fare,
         currency: 'GHS',
         paymentMethod,
-        paymentStatus,
+        paymentStatus: 'pending',
       });
     } catch (error: any) {
       await client.query('ROLLBACK').catch(() => { });
@@ -628,13 +652,34 @@ router.post(
         error?.response?.data || error?.message || error,
       );
 
-      return res.status(502).json({
+      const failure = paystackFailureMessage(error);
+
+      // Record a failed attempt (not pending) so the passenger can safely retry.
+      if (paymentReference && attemptedMethod) {
+        try {
+          const failedChannel = attemptedMethod === 'card' ? 'card' : 'mobile_money';
+          const failedProvider = error?.response?.data || {
+            message: error?.message || 'Payment initialization failed.',
+          };
+          await pool.query(
+            `INSERT INTO public.ride_payment_transactions
+              (ride_id, passenger_id, reference, channel, payment_method,
+               amount, status, provider_response, created_at, updated_at)
+             SELECT $1, r.passenger_id, $2, $3, $4, r.fare, 'failed', $5::jsonb, NOW(), NOW()
+               FROM public.rides r
+              WHERE r.id = $1`,
+            [id, paymentReference, failedChannel, attemptedMethod, JSON.stringify(failedProvider)],
+          );
+        } catch (recordError) {
+          console.error('Could not record failed ride payment attempt:', recordError);
+        }
+      }
+
+      return res.status(failure.status).json({
         success: false,
-        code: 'MOMO_INITIALIZATION_FAILED',
-        message:
-          error?.response?.data?.message ||
-          error?.message ||
-          'Could not initialize payment.',
+        code: failure.code,
+        message: failure.message,
+        paymentStatus: 'failed',
       });
     } finally {
       client.release();
@@ -684,6 +729,8 @@ router.post(
           WHERE t.ride_id = $1
             AND t.reference = $2
             AND t.channel = 'mobile_money'
+            AND t.status = 'pending'
+            AND r.status = 'completed'
             AND p.firebase_uid = $3`,
         [id, reference, uid],
       );
@@ -812,24 +859,12 @@ router.post(
         });
       }
 
-      // The passenger can authorize Mobile Money during booking. Payment
-      // verification must therefore work while the ride is requested,
-      // accepted, arrived, started, or completed. A cancelled ride is blocked.
-      const verifiableRideStatuses = new Set([
-        'requested',
-        'accepted',
-        'arrived',
-        'started',
-        'completed',
-      ]);
-      const currentRideStatus = String(row.status || '').trim().toLowerCase();
-      if (!verifiableRideStatuses.has(currentRideStatus)) {
+      if (row.status !== 'completed') {
         await client.query('ROLLBACK');
 
         return res.status(409).json({
           success: false,
-          code: 'RIDE_NOT_PAYABLE',
-          message: 'Payment cannot be verified for a cancelled or inactive ride.',
+          message: 'Ride is not completed.',
         });
       }
 
@@ -870,10 +905,9 @@ router.post(
         Math.round(expectedAmount * 100);
 
       if (!valid) {
-        const verifiedStatus = String(verified.status || '').toLowerCase();
-        const isFailed = ['failed', 'reversed', 'abandoned'].includes(verifiedStatus);
-        const failure = paystackFailureMessage(verified.raw);
-        const savedStatus = isFailed ? 'failed' : 'pending';
+        const providerStatus = String(verified.status || '').toLowerCase();
+        const failed = ['failed', 'abandoned', 'reversed'].includes(providerStatus);
+        const transactionStatus = failed ? 'failed' : 'pending';
 
         await client.query(
           `UPDATE public.ride_payment_transactions
@@ -881,32 +915,18 @@ router.post(
                   provider_response = $2::jsonb,
                   updated_at = NOW()
             WHERE id = $3`,
-          [
-            savedStatus,
-            JSON.stringify(verified.raw),
-            row.tx_id,
-          ],
+          [transactionStatus, JSON.stringify(verified.raw), row.tx_id],
         );
 
         await client.query('COMMIT');
 
-        if (isFailed) {
-          return res.status(402).json({
-            success: false,
-            paymentStatus: 'failed',
-            status: 'failed',
-            code: failure.code,
-            message: failure.message,
-          });
-        }
-
         return res.status(402).json({
           success: false,
-          paymentStatus: 'pending',
-          status: 'pending',
-          code: 'PAYMENT_NOT_CONFIRMED',
-          message:
-            'Your payment is still awaiting confirmation. Approve the prompt on your phone and check again.',
+          paymentStatus: transactionStatus,
+          code: failed ? 'PAYMENT_FAILED' : 'PAYMENT_NOT_CONFIRMED',
+          message: failed
+            ? 'The payment was declined. Please check your Mobile Money balance or card details and try again.'
+            : 'Paystack has not confirmed the exact ride payment amount yet.',
         });
       }
 
