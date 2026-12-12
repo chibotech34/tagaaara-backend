@@ -69,6 +69,32 @@ function isMobileMoneyMethod(
   ].includes(method);
 }
 
+function paystackFailureMessage(raw: any): { code: string; message: string } {
+  const data = raw?.data?.data ?? raw?.data ?? {};
+  const gatewayMessage = String(
+    data?.gateway_response || data?.message || raw?.message || '',
+  ).trim();
+  const normalized = gatewayMessage.toUpperCase();
+
+  if (
+    normalized.includes('LOW_BALANCE') ||
+    normalized.includes('INSUFFICIENT') ||
+    normalized.includes('PAYEE_LIMIT') ||
+    normalized.includes('NOT_ALLOWED')
+  ) {
+    return {
+      code: 'INSUFFICIENT_BALANCE_OR_LIMIT',
+      message:
+        'Insufficient balance or transaction limit reached. Please fund your Mobile Money wallet, check your wallet limits, or try another payment method.',
+    };
+  }
+
+  return {
+    code: 'PAYMENT_FAILED',
+    message: gatewayMessage || 'Your payment could not be completed. Please try again or use another payment method.',
+  };
+}
+
 function methodProvider(
   method: string,
 ): PaystackProvider | null {
@@ -130,7 +156,6 @@ async function loadOwnedRide(
   client: any,
   rideId: number,
   uid: string,
-  allowPaymentBeforeCompletion = false,
 ): Promise<OwnedRideResult> {
   const result = await client.query(
     `SELECT
@@ -156,24 +181,10 @@ async function loadOwnedRide(
     return { error: 'FORBIDDEN' };
   }
 
-  // Cash confirmation is restricted to completed rides. Electronic payment,
-  // however, is initiated by the passenger during booking, while the ride is
-  // normally still in 'requested' state. Permit payment initialization for
-  // every live ride state, but never for a cancelled ride.
+  // All payment methods are charged/confirmed only after the driver
+  // completes the ride. Booking and active ride states must never be charged.
   const rideStatus = String(ride.status || '').trim().toLowerCase();
-  const payableLiveStatuses = new Set([
-    'requested',
-    'accepted',
-    'arrived',
-    'started',
-    'completed',
-  ]);
-
-  if (allowPaymentBeforeCompletion) {
-    if (!payableLiveStatuses.has(rideStatus)) {
-      return { error: 'RIDE_NOT_COMPLETED' };
-    }
-  } else if (rideStatus !== 'completed') {
+  if (rideStatus !== 'completed') {
     return { error: 'RIDE_NOT_COMPLETED' };
   }
 
@@ -241,15 +252,8 @@ router.post(
         });
       }
 
-      if (ride.payment_method !== 'cash') {
-        await client.query('ROLLBACK');
-
-        return res.status(409).json({
-          success: false,
-          code: 'NOT_CASH_PAYMENT',
-          message: 'This ride is not configured for cash payment.',
-        });
-      }
+      // The passenger chooses cash after completion. Older rides may still
+      // contain a previous/default method, so the final confirmation sets it.
 
       // Do not allow cash confirmation if a pending electronic
       // payment transaction exists for this ride.
@@ -274,7 +278,8 @@ router.post(
 
       await client.query(
         `UPDATE public.rides
-            SET payment_status = 'paid',
+            SET payment_method = 'cash',
+                payment_status = 'paid',
                 paid_at = NOW()
           WHERE id = $1`,
         [id],
@@ -355,9 +360,8 @@ router.post(
     try {
       await client.query('BEGIN');
 
-      // Mobile Money/card is selected while booking, before the ride is
-      // completed. Do not apply the cash-confirmation completion restriction.
-      const owned = await loadOwnedRide(client, id, uid, true);
+      // Payment can only be initialized after the ride has been completed.
+      const owned = await loadOwnedRide(client, id, uid);
 
       if ('error' in owned) {
         await client.query('ROLLBACK');
@@ -525,6 +529,15 @@ router.post(
           'Please approve the payment prompt on your phone.';
 
         providerResponse = charge.raw;
+
+        // Paystack may return HTTP/API success while the actual charge
+        // status inside data is already 'failed'. Detect that immediately.
+        const chargeStatus = String(charge.status || 'pending').toLowerCase();
+        if (chargeStatus === 'failed' || chargeStatus === 'reversed') {
+          const failure = paystackFailureMessage(charge.raw);
+          paymentStatus = 'failed';
+          displayText = failure.message;
+        }
       }
 
       /* ------------------------------------------------------------------
@@ -546,7 +559,7 @@ router.post(
             provider_response
           )
          VALUES
-          ($1, $2, $3, $4, $5, $6, 'pending', $7, $8, $9::jsonb)`,
+          ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10::jsonb)`,
         [
           id,
           ride.passenger_id,
@@ -554,6 +567,7 @@ router.post(
           channel,
           paymentMethod,
           fare,
+          paymentStatus,
           authorizationUrl,
           accessCode,
           JSON.stringify(providerResponse),
@@ -579,6 +593,21 @@ router.post(
         status: paymentStatus,
       });
 
+      if (paymentStatus === 'failed') {
+        const failure = paystackFailureMessage(providerResponse);
+        return res.status(402).json({
+          success: false,
+          code: failure.code,
+          message: failure.message,
+          reference,
+          status: 'failed',
+          paymentStatus: 'failed',
+          amount: fare,
+          currency: 'GHS',
+          paymentMethod,
+        });
+      }
+
       return res.status(200).json({
         success: true,
         reference,
@@ -589,7 +618,7 @@ router.post(
         amount: fare,
         currency: 'GHS',
         paymentMethod,
-        paymentStatus: 'pending',
+        paymentStatus,
       });
     } catch (error: any) {
       await client.query('ROLLBACK').catch(() => { });
@@ -841,13 +870,19 @@ router.post(
         Math.round(expectedAmount * 100);
 
       if (!valid) {
+        const verifiedStatus = String(verified.status || '').toLowerCase();
+        const isFailed = ['failed', 'reversed', 'abandoned'].includes(verifiedStatus);
+        const failure = paystackFailureMessage(verified.raw);
+        const savedStatus = isFailed ? 'failed' : 'pending';
+
         await client.query(
           `UPDATE public.ride_payment_transactions
-              SET status = 'pending',
-                  provider_response = $1::jsonb,
+              SET status = $1,
+                  provider_response = $2::jsonb,
                   updated_at = NOW()
-            WHERE id = $2`,
+            WHERE id = $3`,
           [
+            savedStatus,
             JSON.stringify(verified.raw),
             row.tx_id,
           ],
@@ -855,12 +890,23 @@ router.post(
 
         await client.query('COMMIT');
 
+        if (isFailed) {
+          return res.status(402).json({
+            success: false,
+            paymentStatus: 'failed',
+            status: 'failed',
+            code: failure.code,
+            message: failure.message,
+          });
+        }
+
         return res.status(402).json({
           success: false,
           paymentStatus: 'pending',
+          status: 'pending',
           code: 'PAYMENT_NOT_CONFIRMED',
           message:
-            'Paystack has not confirmed the exact ride payment amount.',
+            'Your payment is still awaiting confirmation. Approve the prompt on your phone and check again.',
         });
       }
 
