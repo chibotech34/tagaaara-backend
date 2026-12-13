@@ -1417,8 +1417,30 @@ router.get(
                     .json({ success: false, message: 'Invalid ride ID.' });
             }
 
-            const actor = await resolveActor(uid);
-            if (!actor) {
+            // Resolve passenger and driver independently. Do not use a
+            // single role resolver here: a UID lookup in one table must not
+            // hide a valid matching profile in the other table.
+            const [passengerProfile, driverProfile] = await Promise.all([
+                pool.query(
+                    `SELECT id FROM public.passengers
+                     WHERE firebase_uid = $1::text LIMIT 1`,
+                    [uid]
+                ),
+                pool.query(
+                    `SELECT id FROM public.drivers
+                     WHERE uid = $1::text LIMIT 1`,
+                    [uid]
+                ),
+            ]);
+
+            const passengerId = passengerProfile.rows.length > 0
+                ? Number(passengerProfile.rows[0].id)
+                : null;
+            const driverId = driverProfile.rows.length > 0
+                ? Number(driverProfile.rows[0].id)
+                : null;
+
+            if (passengerId === null && driverId === null) {
                 return res
                     .status(404)
                     .json({ success: false, message: 'Profile not found.' });
@@ -1442,19 +1464,19 @@ router.get(
             }
 
             const isPassenger =
-                actor.role === 'passenger' &&
-                Number(rideRow.passenger_id) === actor.id;
+                passengerId !== null &&
+                Number(rideRow.passenger_id) === passengerId;
             const isAssignedDriver =
-                actor.role === 'driver' &&
+                driverId !== null &&
                 rideRow.driver_id !== null &&
-                String(rideRow.driver_id) === String(actor.id);
+                String(rideRow.driver_id) === String(driverId);
             // A driver may load a requested broadcast ride (or one directed
             // to that driver) from the pending list before accepting it.
             const isPendingRideForDriver =
-                actor.role === 'driver' &&
+                driverId !== null &&
                 rideRow.status === 'requested' &&
                 (rideRow.driver_id === null ||
-                    String(rideRow.driver_id) === String(actor.id));
+                    String(rideRow.driver_id) === String(driverId));
 
             if (!isPassenger && !isAssignedDriver && !isPendingRideForDriver) {
                 return res.status(403).json({
