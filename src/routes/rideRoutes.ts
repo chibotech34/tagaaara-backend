@@ -724,12 +724,12 @@ router.post(
                     $13,
                     $14,
                     CASE
-                        WHEN $2 IS NOT NULL
+                        WHEN $2::text IS NOT NULL
                         THEN ROUND(($9 * 0.80)::numeric, 2)
                         ELSE NULL
                     END,
                     CASE
-                        WHEN $2 IS NOT NULL
+                        WHEN $2::text IS NOT NULL
                         THEN ROUND(($9 * 0.20)::numeric, 2)
                         ELSE NULL
                     END,
