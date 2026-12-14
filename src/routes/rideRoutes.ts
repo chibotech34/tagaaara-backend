@@ -1991,7 +1991,78 @@ router.get(
 );
 
 /* ============================================================
-   10. START RIDE
+   10. MARK DRIVER AS ARRIVED AT PICKUP
+   POST /rides/:rideId/arrive
+
+   Only the driver assigned to the ride may mark arrival.
+   The ride must currently be in the accepted state.
+============================================================ */
+
+router.post(
+    '/rides/:rideId/arrive',
+    verifyFirebaseToken,
+    async (
+        req: AuthenticatedRequest,
+        res: Response,
+    ) => {
+        try {
+            const rideId = Number(req.params.rideId);
+            const uid = getAuthenticatedUid(req);
+
+            if (!Number.isInteger(rideId) || rideId <= 0) {
+                return res.status(400).json({
+                    success: false,
+                    message: 'Invalid ride ID.',
+                });
+            }
+
+            if (!uid) {
+                return res.status(401).json({
+                    success: false,
+                    message: 'Unauthenticated.',
+                });
+            }
+
+            const result = await pool.query(
+                `
+                UPDATE public.rides r
+                SET status = 'arrived'
+                FROM public.drivers d
+                WHERE r.id = $1
+                  AND r.driver_id = d.id
+                  AND d.uid = $2
+                  AND r.status = 'accepted'
+                RETURNING r.id, r.status
+                `,
+                [rideId, uid],
+            );
+
+            if (result.rows.length === 0) {
+                return res.status(409).json({
+                    success: false,
+                    message:
+                        'Ride not found, not assigned to this driver, or cannot be marked as arrived.',
+                });
+            }
+
+            return res.status(200).json({
+                success: true,
+                ride: result.rows[0],
+                message: 'Driver arrived at pickup successfully.',
+            });
+        } catch (error: unknown) {
+            console.error('❌ Arrive at pickup error:', error);
+
+            return res.status(500).json({
+                success: false,
+                message: 'Server error while updating arrival status.',
+            });
+        }
+    },
+);
+
+/* ============================================================
+   11. START RIDE
 ============================================================ */
 
 router.post(
@@ -2026,7 +2097,7 @@ router.post(
                     WHERE r.id = $1
                       AND r.driver_id = d.id
                       AND d.uid = $2
-                      AND r.status = 'accepted'
+                      AND r.status = 'arrived'
                     RETURNING
                         r.id,
                         r.status
@@ -2067,7 +2138,7 @@ router.post(
 );
 
 /* ============================================================
-   11. COMPLETE RIDE
+   12. COMPLETE RIDE
 ============================================================ */
 
 router.post(
