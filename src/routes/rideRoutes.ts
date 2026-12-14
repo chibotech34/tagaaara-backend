@@ -456,6 +456,36 @@ router.post(
             } = req.body;
 
             /* ------------------------------------------------
+               Require a selected driver before booking
+            ------------------------------------------------ */
+
+            if (
+                driver_id === null ||
+                driver_id === undefined ||
+                String(driver_id).trim() === ''
+            ) {
+                return res.status(400).json({
+                    success: false,
+                    message:
+                        'Please select a driver before processing your ride.',
+                    code: 'DRIVER_NOT_SELECTED',
+                });
+            }
+
+            const selectedDriverId = Number(driver_id);
+
+            if (
+                !Number.isInteger(selectedDriverId) ||
+                selectedDriverId <= 0
+            ) {
+                return res.status(400).json({
+                    success: false,
+                    message: 'Please select a valid driver before processing your ride.',
+                    code: 'INVALID_DRIVER_SELECTION',
+                });
+            }
+
+            /* ------------------------------------------------
                Validate passenger
             ------------------------------------------------ */
 
@@ -556,8 +586,8 @@ router.post(
                 }
                 | null = null;
 
-            if (driver_id !== null && driver_id !== undefined) {
-                const driverId = Number(driver_id);
+            {
+                const driverId = selectedDriverId;
 
                 if (
                     !Number.isInteger(driverId) ||
@@ -943,11 +973,30 @@ router.post(
                 destination_address,
             } = req.body;
 
-            if (!driver_id) {
+            if (
+                driver_id === null ||
+                driver_id === undefined ||
+                String(driver_id).trim() === ''
+            ) {
                 return res.status(400).json({
                     success: false,
                     message:
-                        'driver_id is required.',
+                        'Please select a driver before processing your ride.',
+                    code: 'DRIVER_NOT_SELECTED',
+                });
+            }
+
+            const selectedDriverId = Number(driver_id);
+
+            if (
+                !Number.isInteger(selectedDriverId) ||
+                selectedDriverId <= 0
+            ) {
+                return res.status(400).json({
+                    success: false,
+                    message:
+                        'Please select a valid driver before processing your ride.',
+                    code: 'INVALID_DRIVER_SELECTION',
                 });
             }
 
@@ -1024,7 +1073,7 @@ router.post(
                       AND is_available = true
                     LIMIT 1
                     `,
-                    [Number(driver_id)],
+                    [selectedDriverId],
                 );
 
             if (
