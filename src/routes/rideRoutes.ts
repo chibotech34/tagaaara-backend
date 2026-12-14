@@ -1917,6 +1917,103 @@ router.post(
 );
 
 /* ============================================================
+   GET FULL RIDE DETAILS
+   GET /rides/:rideId
+
+   Passenger TrackRideScreen polls this endpoint. Returning the
+   authoritative status here is essential: otherwise the passenger
+   screen can remain on its initial "accepted" state.
+============================================================ */
+
+router.get(
+    '/rides/:rideId',
+    verifyFirebaseToken,
+    async (
+        req: AuthenticatedRequest,
+        res: Response,
+    ) => {
+        try {
+            const rideId = Number(req.params.rideId);
+            const uid = getAuthenticatedUid(req);
+
+            if (!Number.isInteger(rideId) || rideId <= 0) {
+                return res.status(400).json({
+                    success: false,
+                    message: 'Invalid ride ID.',
+                });
+            }
+
+            if (!uid) {
+                return res.status(401).json({
+                    success: false,
+                    message: 'Unauthenticated.',
+                });
+            }
+
+            const result = await pool.query(
+                `
+                SELECT
+                    r.id AS "rideId",
+                    r.passenger_id AS "passengerId",
+                    r.driver_id AS "driverId",
+                    r.pickup_address AS "pickupAddress",
+                    r.destination_address AS "destinationAddress",
+                    ST_Y(r.pickup) AS "pickupLat",
+                    ST_X(r.pickup) AS "pickupLng",
+                    ST_Y(r.destination) AS "destLat",
+                    ST_X(r.destination) AS "destLng",
+                    r.distance,
+                    r.distance AS "distanceKm",
+                    r.duration,
+                    r.duration AS "durationMin",
+                    r.fare,
+                    r.driver_earnings AS "driverEarnings",
+                    r.tegaara_commission AS "tegaaraCommission",
+                    r.payment_method AS "paymentMethod",
+                    r.payment_status AS "paymentStatus",
+                    r.status,
+                    r.ride_type AS "rideType",
+                    r.requested_at AS "requestedAt",
+                    r.completed_at AS "completedAt",
+                    p.full_name AS "passengerName",
+                    d.full_name AS "driverName"
+                FROM public.rides r
+                LEFT JOIN public.passengers p
+                    ON p.id = r.passenger_id
+                LEFT JOIN public.drivers d
+                    ON r.driver_id = d.id::text
+                WHERE r.id = $1
+                  AND (
+                      p.firebase_uid = $2
+                      OR d.uid = $2
+                  )
+                LIMIT 1
+                `,
+                [rideId, uid],
+            );
+
+            if (result.rows.length === 0) {
+                return res.status(404).json({
+                    success: false,
+                    message: 'Ride not found or access denied.',
+                });
+            }
+
+            return res.status(200).json({
+                success: true,
+                ride: result.rows[0],
+            });
+        } catch (error) {
+            console.error('❌ Full ride details error:', error);
+            return res.status(500).json({
+                success: false,
+                message: 'Server error while fetching ride details.',
+            });
+        }
+    },
+);
+
+/* ============================================================
    9. GET RIDE STATUS
 ============================================================ */
 
