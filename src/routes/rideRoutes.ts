@@ -661,17 +661,11 @@ router.post(
                     : 'standard';
 
             /*
-             * If a specific driver was selected:
-             * status = accepted
-             *
-             * Otherwise:
-             * status = requested
+             * Selecting or notifying a driver must NEVER accept a ride.
+             * Every new ride stays unassigned and requested until the
+             * authenticated driver calls POST /rides/:rideId/accept.
              */
-
-            const rideStatus =
-                driver !== null
-                    ? 'accepted'
-                    : 'requested';
+            const rideStatus = 'requested';
 
             /* ------------------------------------------------
                CREATE RIDE
@@ -723,16 +717,8 @@ router.post(
                     $12,
                     $13,
                     $14,
-                    CASE
-                        WHEN $2::text IS NOT NULL
-                        THEN ROUND(($9 * 0.80)::numeric, 2)
-                        ELSE NULL
-                    END,
-                    CASE
-                        WHEN $2::text IS NOT NULL
-                        THEN ROUND(($9 * 0.20)::numeric, 2)
-                        ELSE NULL
-                    END,
+                    NULL,
+                    NULL,
                     NOW()
                 )
                 RETURNING
@@ -754,7 +740,7 @@ router.post(
                 `,
                 [
                     passengerId,
-                    driver?.id ?? null,
+                    null, // Driver is assigned only after explicit acceptance.
 
                     pickupLng,
                     pickupLat,
@@ -1123,33 +1109,32 @@ router.post(
                     )
                     VALUES (
                         $1,
-                        $2,
+                        NULL,
                         ST_SetSRID(
-                            ST_MakePoint($3, $4),
+                            ST_MakePoint($2, $3),
                             4326
                         ),
                         ST_SetSRID(
-                            ST_MakePoint($5, $6),
+                            ST_MakePoint($4, $5),
                             4326
                         ),
                         NULL,
                         NULL,
-                        $7,
+                        $6,
                         'standard',
                         'pending',
-                        'accepted',
+                        'requested',
+                        $7,
                         $8,
                         $9,
-                        $10,
-                        ROUND(($7 * 0.80)::numeric, 2),
-                        ROUND(($7 * 0.20)::numeric, 2),
+                        NULL,
+                        NULL,
                         NOW()
                     )
                     RETURNING id
                     `,
                     [
                         passenger.id,
-                        driver.id,
 
                         pickup.lng,
                         pickup.lat,
@@ -1366,12 +1351,12 @@ router.post(
                         status = 'accepted',
                         driver_earnings =
                             ROUND(
-                                (fare * 0.80)::numeric,
+                                (fare * 0.90)::numeric,
                                 2
                             ),
                         tegaara_commission =
                             ROUND(
-                                (fare * 0.20)::numeric,
+                                (fare * 0.10)::numeric,
                                 2
                             )
                     WHERE id = $2
@@ -1589,12 +1574,12 @@ router.post(
                         status = 'accepted',
                         driver_earnings =
                             ROUND(
-                                (fare * 0.80)::numeric,
+                                (fare * 0.90)::numeric,
                                 2
                             ),
                         tegaara_commission =
                             ROUND(
-                                (fare * 0.20)::numeric,
+                                (fare * 0.10)::numeric,
                                 2
                             )
                     WHERE id = $2
