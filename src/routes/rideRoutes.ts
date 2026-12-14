@@ -2029,7 +2029,7 @@ router.post(
                 SET status = 'arrived'
                 FROM public.drivers d
                 WHERE r.id = $1
-                  AND r.driver_id = d.id
+                  AND r.driver_id = d.id::text
                   AND d.uid = $2
                   AND r.status = 'accepted'
                 RETURNING r.id, r.status
@@ -2095,7 +2095,7 @@ router.post(
                         status = 'started'
                     FROM public.drivers d
                     WHERE r.id = $1
-                      AND r.driver_id = d.id
+                      AND r.driver_id = d.id::text
                       AND d.uid = $2
                       AND r.status = 'arrived'
                     RETURNING
@@ -2172,7 +2172,7 @@ router.post(
                         completed_at = NOW()
                     FROM public.drivers d
                     WHERE r.id = $1
-                      AND r.driver_id = d.id
+                      AND r.driver_id = d.id::text
                       AND d.uid = $2
                       AND r.status = 'started'
                     RETURNING
@@ -2308,7 +2308,7 @@ router.post(
                           )
                           OR
                           r.driver_id = (
-                              SELECT d.id
+                              SELECT d.id::text
                               FROM public.drivers d
                               WHERE d.uid = $2
                               LIMIT 1
