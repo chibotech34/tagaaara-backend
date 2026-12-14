@@ -1917,6 +1917,181 @@ router.post(
 );
 
 /* ============================================================
+   GET /rides/pending
+   Driver app requests this endpoint to retrieve nearby rides.
+
+   IMPORTANT:
+   This static route MUST be registered before /rides/:rideId,
+   otherwise Express treats "pending" as the rideId parameter.
+============================================================ */
+
+router.get(
+    '/rides/pending',
+    verifyFirebaseToken,
+    async (
+        req: AuthenticatedRequest,
+        res: Response,
+    ) => {
+        try {
+            const uid = getAuthenticatedUid(req);
+
+            if (!uid) {
+                return res.status(401).json({
+                    success: false,
+                    message: 'Unauthenticated.',
+                    code: 'UNAUTHENTICATED',
+                });
+            }
+
+            // driverId in the query string is the Firebase UID, not drivers.id.
+            // The authenticated token remains the source of truth.
+            const requestedDriverId =
+                typeof req.query.driverId === 'string'
+                    ? req.query.driverId.trim()
+                    : '';
+
+            if (requestedDriverId && requestedDriverId !== uid) {
+                return res.status(403).json({
+                    success: false,
+                    message: 'Driver ID does not match authenticated user.',
+                    code: 'DRIVER_ID_MISMATCH',
+                });
+            }
+
+            const lat = Number(req.query.lat);
+            const lng = Number(req.query.lng);
+            const requestedRadiusKm =
+                req.query.radiusKm === undefined
+                    ? 10
+                    : Number(req.query.radiusKm);
+
+            if (
+                !Number.isFinite(lat) ||
+                !Number.isFinite(lng) ||
+                lat < -90 || lat > 90 ||
+                lng < -180 || lng > 180
+            ) {
+                return res.status(400).json({
+                    success: false,
+                    message: 'Valid latitude and longitude are required.',
+                    code: 'INVALID_COORDINATES',
+                });
+            }
+
+            if (
+                !Number.isFinite(requestedRadiusKm) ||
+                requestedRadiusKm <= 0
+            ) {
+                return res.status(400).json({
+                    success: false,
+                    message: 'radiusKm must be a positive number.',
+                    code: 'INVALID_RADIUS',
+                });
+            }
+
+            // Cap the search at 50 km to avoid unnecessarily broad queries.
+            const radiusMeters = Math.min(requestedRadiusKm, 50) * 1000;
+
+            const driverResult = await pool.query(
+                `
+                SELECT
+                    id,
+                    status,
+                    is_online,
+                    is_available
+                FROM public.drivers
+                WHERE uid = $1
+                LIMIT 1
+                `,
+                [uid],
+            );
+
+            if (driverResult.rows.length === 0) {
+                return res.status(404).json({
+                    success: false,
+                    message: 'Driver profile not found.',
+                    code: 'DRIVER_NOT_FOUND',
+                });
+            }
+
+            const driver = driverResult.rows[0];
+
+            if (driver.status !== 'approved') {
+                return res.status(403).json({
+                    success: false,
+                    message: 'Driver account is not approved.',
+                    code: 'DRIVER_NOT_APPROVED',
+                });
+            }
+
+            if (!driver.is_online || !driver.is_available) {
+                return res.status(200).json([]);
+            }
+
+            const result = await pool.query(
+                `
+                SELECT
+                    r.id,
+                    r.passenger_id,
+                    r.pickup_address,
+                    r.destination_address,
+                    ST_Y(r.pickup) AS pickup_lat,
+                    ST_X(r.pickup) AS pickup_lng,
+                    ST_Y(r.destination) AS dest_lat,
+                    ST_X(r.destination) AS dest_lng,
+                    r.distance,
+                    r.duration,
+                    r.fare,
+                    r.payment_method,
+                    r.payment_status,
+                    r.status,
+                    r.ride_type,
+                    r.requested_at,
+                    p.full_name AS passenger_name,
+                    p.profile_photo_url AS passenger_photo_url,
+                    5.0 AS passenger_rating,
+                    ST_Distance(
+                        r.pickup::geography,
+                        ST_SetSRID(
+                            ST_MakePoint($2, $1),
+                            4326
+                        )::geography
+                    ) / 1000.0 AS distance_to_pickup
+                FROM public.rides r
+                INNER JOIN public.passengers p
+                    ON p.id = r.passenger_id
+                WHERE r.status = 'requested'
+                  AND r.driver_id IS NULL
+                  AND ST_DWithin(
+                        r.pickup::geography,
+                        ST_SetSRID(
+                            ST_MakePoint($2, $1),
+                            4326
+                        )::geography,
+                        $3
+                  )
+                ORDER BY
+                    distance_to_pickup ASC,
+                    r.requested_at ASC
+                LIMIT 20
+                `,
+                [lat, lng, radiusMeters],
+            );
+
+            return res.status(200).json(result.rows);
+        } catch (error: unknown) {
+            console.error('❌ Pending rides error:', error);
+
+            return res.status(500).json({
+                success: false,
+                message: 'Unable to retrieve pending rides.',
+                code: 'PENDING_RIDES_FETCH_FAILED',
+            });
+        }
+    },
+);
+
+/* ============================================================
    GET FULL RIDE DETAILS
    GET /rides/:rideId
 
