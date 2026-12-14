@@ -383,7 +383,7 @@ router.get(
                     ON p.id = r.passenger_id
 
                 WHERE r.status = 'requested'
-                  AND r.driver_id IS NULL
+                  AND r.driver_id = $4
 
                   AND ST_DWithin(
                         r.pickup::geography,
@@ -406,7 +406,7 @@ router.get(
 
             const result = await pool.query(
                 query,
-                [lat, lng, radius],
+                [lat, lng, radius, driver.id],
             );
 
             return res.status(200).json(result.rows);
@@ -770,7 +770,7 @@ router.post(
                 `,
                 [
                     passengerId,
-                    null, // Driver is assigned only after explicit acceptance.
+                    selectedDriverId, // Save the driver selected by the passenger.
 
                     pickupLng,
                     pickupLat,
@@ -861,7 +861,7 @@ router.post(
 
                     driverEarnings:
                         (
-                            rideFare * 0.8
+                            rideFare * 0.90
                         ).toFixed(2),
                 };
 
@@ -1158,24 +1158,24 @@ router.post(
                     )
                     VALUES (
                         $1,
-                        NULL,
+                        $2,
                         ST_SetSRID(
-                            ST_MakePoint($2, $3),
+                            ST_MakePoint($3, $4),
                             4326
                         ),
                         ST_SetSRID(
-                            ST_MakePoint($4, $5),
+                            ST_MakePoint($5, $6),
                             4326
                         ),
                         NULL,
                         NULL,
-                        $6,
+                        $7,
                         'standard',
                         'pending',
                         'requested',
-                        $7,
                         $8,
                         $9,
+                        $10,
                         NULL,
                         NULL,
                         NOW()
@@ -1184,6 +1184,7 @@ router.post(
                     `,
                     [
                         passenger.id,
+                        selectedDriverId,
 
                         pickup.lng,
                         pickup.lat,
@@ -1262,7 +1263,7 @@ router.post(
 
                         driverEarnings:
                             (
-                                fare * 0.8
+                                fare * 0.90
                             ).toFixed(2),
                     },
 
@@ -1410,7 +1411,7 @@ router.post(
                             )
                     WHERE id = $2
                       AND status = 'requested'
-                      AND driver_id IS NULL
+                      AND driver_id = $1
                     RETURNING
                         id,
                         passenger_id,
@@ -1633,7 +1634,7 @@ router.post(
                             )
                     WHERE id = $2
                       AND status = 'requested'
-                      AND driver_id IS NULL
+                      AND driver_id = $1
                     RETURNING
                         id,
                         passenger_id,
@@ -2095,7 +2096,7 @@ router.get(
                 INNER JOIN public.passengers p
                     ON p.id = r.passenger_id
                 WHERE r.status = 'requested'
-                  AND r.driver_id IS NULL
+                  AND r.driver_id = $4
                   AND ST_DWithin(
                         r.pickup::geography,
                         ST_SetSRID(
@@ -2109,7 +2110,7 @@ router.get(
                     r.requested_at ASC
                 LIMIT 20
                 `,
-                [lat, lng, radiusMeters],
+                [lat, lng, radiusMeters, driver.id],
             );
 
             return res.status(200).json(result.rows);
