@@ -241,6 +241,65 @@ const ALLOWED_IMAGE_FIELDS = new Set([
 |--------------------------------------------------------------------------
 */
 
+/*
+|--------------------------------------------------------------------------
+| POST /api/drivers/check-phone
+|--------------------------------------------------------------------------
+| Public pre-login lookup. The driver database determines whether the
+| supplied Ghanaian phone number already belongs to a driver account.
+*/
+
+router.post(
+    '/check-phone',
+    async (req: Request, res: Response): Promise<void> => {
+        try {
+            const rawPhone = String(req.body?.phone ?? '').trim();
+            let digits = rawPhone.replace(/\D/g, '');
+
+            // Accept Ghana local (0XXXXXXXXX) and international (+233XXXXXXXXX).
+            if (digits.startsWith('233') && digits.length === 12) {
+                digits = digits.slice(3);
+            } else if (digits.startsWith('0') && digits.length === 10) {
+                digits = digits.slice(1);
+            }
+
+            if (!/^\d{9}$/.test(digits)) {
+                res.status(400).json({
+                    success: false,
+                    registered: false,
+                    message: 'Please provide a valid Ghanaian mobile number.',
+                    code: 'INVALID_PHONE',
+                });
+                return;
+            }
+
+            const result = await pool.query(
+                `SELECT id
+                 FROM public.drivers
+                 WHERE RIGHT(
+                     REGEXP_REPLACE(COALESCE(phone, ''), '[^0-9]', '', 'g'),
+                     9
+                 ) = $1
+                 LIMIT 1`,
+                [digits],
+            );
+
+            res.status(200).json({
+                success: true,
+                registered: result.rows.length > 0,
+            });
+        } catch (error: unknown) {
+            const e = error as { message?: string };
+            console.error('Driver phone lookup failed:', e);
+            res.status(500).json({
+                success: false,
+                message: 'Unable to check driver registration at this time.',
+                code: 'DRIVER_PHONE_CHECK_FAILED',
+            });
+        }
+    },
+);
+
 router.post(
     '/register',
     verifyFirebaseToken,
