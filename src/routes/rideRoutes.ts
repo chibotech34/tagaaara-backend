@@ -485,528 +485,233 @@ router.get(
 );
 
 /* ============================================================
-   3. POST /rides
-   Passenger books a selected driver.
+   RESERVED WALLET RIDE CREATION
+
+   Both public booking endpoints use this one implementation. A full fare
+   reservation is created in the same DB transaction as the ride row.
 ============================================================ */
 
-router.post(
-    '/rides',
-    verifyFirebaseToken,
-    async (req: AuthenticatedRequest, res: Response) => {
-        try {
-            const {
-                passenger_id,
-                driver_id,
-                pickup,
-                destination,
-                distance,
-                duration,
-                fare,
-                ride_type,
-                payment_method,
-                pickup_address,
-                destination_address,
-            } = req.body;
+function calculateServerFare(distanceKm: number, rideType: string): number {
+    const premium = rideType.toLowerCase() === 'premium';
+    const base = premium ? 8.0 : 5.0;
+    const perKm = premium ? 2.5 : 1.5;
+    const subtotal = base + distanceKm * perKm;
+    return Math.round((subtotal * 1.10 + Number.EPSILON) * 100) / 100;
+}
 
-            if (
-                driver_id === null ||
-                driver_id === undefined ||
-                String(driver_id).trim() === ''
-            ) {
-                return res.status(400).json({
-                    success: false,
-                    message: 'Please select a driver before booking.',
-                    code: 'DRIVER_NOT_SELECTED',
-                });
-            }
+function haversineKm(a: LocationPoint, b: LocationPoint): number {
+    const rad = (v: number) => (v * Math.PI) / 180;
+    const dLat = rad(b.lat - a.lat);
+    const dLng = rad(b.lng - a.lng);
+    const x = Math.sin(dLat / 2) ** 2 +
+        Math.cos(rad(a.lat)) * Math.cos(rad(b.lat)) * Math.sin(dLng / 2) ** 2;
+    return 6371.0088 * 2 * Math.atan2(Math.sqrt(x), Math.sqrt(1 - x));
+}
 
-            const selectedDriverId = Number(driver_id);
+async function createReservedRide(
+    req: AuthenticatedRequest,
+    res: Response,
+    compatibility = false,
+) {
+    const body = req.body ?? {};
+    const uid = getAuthenticatedUid(req);
+    if (!uid) return res.status(401).json({ success: false, message: 'Unauthenticated.' });
 
-            if (
-                !Number.isInteger(selectedDriverId) ||
-                selectedDriverId <= 0
-            ) {
-                return res.status(400).json({
-                    success: false,
-                    message: 'Invalid selected driver.',
-                    code: 'INVALID_DRIVER_SELECTION',
-                });
-            }
+    const driverId = Number(body.driver_id);
+    if (!compatibility && (!Number.isInteger(Number(body.passenger_id)) || Number(body.passenger_id) <= 0)) {
+        return res.status(400).json({ success: false, message: 'A valid passenger_id is required.' });
+    }
+    if (!Number.isInteger(driverId) || driverId <= 0) {
+        return res.status(400).json({ success: false, code: 'DRIVER_NOT_SELECTED', message: 'Please select a valid driver.' });
+    }
+    if (!isValidLocation(body.pickup) || !isValidLocation(body.destination)) {
+        return res.status(400).json({ success: false, message: 'Valid pickup and destination are required.' });
+    }
 
-            const passengerId = Number(passenger_id);
+    const pickup: LocationPoint = { lat: Number(body.pickup.lat), lng: Number(body.pickup.lng) };
+    const destination: LocationPoint = { lat: Number(body.destination.lat), lng: Number(body.destination.lng) };
+    const rideType = String(body.ride_type ?? 'standard').trim().toLowerCase() === 'premium' ? 'premium' : 'standard';
+    const distanceKm = haversineKm(pickup, destination);
+    if (!Number.isFinite(distanceKm) || distanceKm <= 0 || distanceKm > 250) {
+        return res.status(400).json({ success: false, code: 'INVALID_DISTANCE', message: 'The pickup and destination distance is invalid.' });
+    }
 
-            if (!Number.isInteger(passengerId) || passengerId <= 0) {
-                return res.status(400).json({
-                    success: false,
-                    message: 'A valid passenger_id is required.',
-                });
-            }
+    // Price is recalculated on the server from the same straight-line distance
+    // and pricing constants used by the current Flutter screen. Never trust
+    // fare/estimated_fare supplied by the client.
+    const fare = calculateServerFare(distanceKm, rideType);
+    const suppliedFare = toNumber(compatibility ? body.estimated_fare : body.fare, null);
+    if (suppliedFare !== null && Math.abs(suppliedFare - fare) > 0.10) {
+        return res.status(409).json({
+            success: false,
+            code: 'FARE_RECALCULATED',
+            message: 'The fare has changed. Review the updated fare and try again.',
+            fare,
+            distanceKm: Number(distanceKm.toFixed(2)),
+        });
+    }
 
-            if (!isValidLocation(pickup)) {
-                return res.status(400).json({
-                    success: false,
-                    message: 'Invalid pickup. Expected { lat, lng }.',
-                });
-            }
+    const client = await pool.connect();
+    let ride: any = null;
+    let passenger: any = null;
+    let driver: any = null;
+    try {
+        await client.query('BEGIN');
 
-            if (!isValidLocation(destination)) {
-                return res.status(400).json({
-                    success: false,
-                    message: 'Invalid destination. Expected { lat, lng }.',
-                });
-            }
-
-            const uid = getAuthenticatedUid(req);
-
-            if (!uid) {
-                return res.status(401).json({
-                    success: false,
-                    message: 'Unauthenticated.',
-                });
-            }
-
-            const passengerResult = await pool.query(
-                `
-                SELECT id, firebase_uid, full_name
-                FROM public.passengers
-                WHERE id = $1
-                  AND firebase_uid = $2
-                LIMIT 1
-                `,
-                [passengerId, uid],
-            );
-
-            if (passengerResult.rows.length === 0) {
-                return res.status(403).json({
-                    success: false,
-                    message: 'Passenger ID does not match authenticated user.',
-                });
-            }
-
-            const passenger = passengerResult.rows[0];
-
-            const driverResult = await pool.query(
-                `
-                SELECT id, uid, full_name, fcm_token
-                FROM public.drivers
-                WHERE id = $1
-                  AND status = 'approved'
-                  AND is_online = true
-                  AND is_available = true
-                LIMIT 1
-                `,
-                [selectedDriverId],
-            );
-
-            if (driverResult.rows.length === 0) {
-                return res.status(409).json({
-                    success: false,
-                    message: 'Driver is no longer available.',
-                });
-            }
-
-            const driver = driverResult.rows[0];
-
-            const activeRideResult = await pool.query(
-                `
-                SELECT id
-                FROM public.rides
-                WHERE passenger_id = $1
-                  AND status IN ('requested', 'accepted', 'arrived', 'started')
-                ORDER BY requested_at DESC
-                LIMIT 1
-                `,
-                [passengerId],
-            );
-
-            if (activeRideResult.rows.length > 0) {
-                return res.status(409).json({
-                    success: false,
-                    message: 'You already have an active ride.',
-                    rideId: activeRideResult.rows[0].id,
-                });
-            }
-
-            const rideDistance = toNumber(distance, null);
-            const rideDuration = toNumber(duration, null);
-            const rideFare = toNumber(fare, 0) ?? 0;
-
-            if (rideFare < 0) {
-                return res.status(400).json({
-                    success: false,
-                    message: 'Fare cannot be negative.',
-                });
-            }
-
-            const rideType =
-                typeof ride_type === 'string' && ride_type.trim()
-                    ? ride_type.trim()
-                    : 'standard';
-
-            const paymentMethod =
-                typeof payment_method === 'string' && payment_method.trim()
-                    ? payment_method.trim()
-                    : 'cash';
-
-            const pickupLat = Number(pickup.lat);
-            const pickupLng = Number(pickup.lng);
-            const destinationLat = Number(destination.lat);
-            const destinationLng = Number(destination.lng);
-
-            const insertResult = await pool.query(
-                `
-                INSERT INTO public.rides (
-                    passenger_id,
-                    driver_id,
-                    pickup,
-                    destination,
-                    distance,
-                    duration,
-                    fare,
-                    payment_method,
-                    payment_status,
-                    status,
-                    ride_type,
-                    pickup_address,
-                    destination_address,
-                    driver_earnings,
-                    tegaara_commission,
-                    requested_at
-                )
-                VALUES (
-                    $1,
-                    $2,
-                    ST_SetSRID(ST_MakePoint($3, $4), 4326),
-                    ST_SetSRID(ST_MakePoint($5, $6), 4326),
-                    $7,
-                    $8,
-                    $9,
-                    $10,
-                    'pending',
-                    'requested',
-                    $11,
-                    $12,
-                    $13,
-                    NULL,
-                    NULL,
-                    NOW()
-                )
-                RETURNING *
-                `,
-                [
-                    passengerId,
-                    String(selectedDriverId),
-                    pickupLng,
-                    pickupLat,
-                    destinationLng,
-                    destinationLat,
-                    rideDistance,
-                    rideDuration,
-                    rideFare,
-                    paymentMethod,
-                    rideType,
-                    pickup_address ?? null,
-                    destination_address ?? null,
-                ],
-            );
-
-            const ride = insertResult.rows[0];
-
-            if (!ride) {
-                throw new Error('Ride was not inserted.');
-            }
-
-            const rideId = ride.id;
-
-            console.log(`Ride ${rideId} created for driver ${selectedDriverId}.`);
-
-            if (driver.fcm_token) {
-                await sendRideNotificationToDriver(
-                    driver.fcm_token,
-                    {
-                        rideId: String(rideId),
-                        passengerId: String(passengerId),
-                        passengerName: passenger.full_name || 'Passenger',
-                        pickupAddress: pickup_address || 'Pickup location',
-                        pickupLat: String(pickupLat),
-                        pickupLng: String(pickupLng),
-                        destinationAddress: destination_address || 'Destination',
-                        destLat: String(destinationLat),
-                        destLng: String(destinationLng),
-                        rideType,
-                        distanceKm: String(rideDistance ?? 0),
-                        durationMin: String(rideDuration ?? 0),
-                        fare: String(rideFare),
-                        driverEarnings: (rideFare * 0.90).toFixed(2),
-                    },
-                    passenger.full_name || 'Passenger',
-                    rideType,
-                );
-            }
-
-            return res.status(201).json({
-                success: true,
-                rideId,
-                ride: {
-                    ...ride,
-                    pickup: {
-                        lat: pickupLat,
-                        lng: pickupLng,
-                    },
-                    destination: {
-                        lat: destinationLat,
-                        lng: destinationLng,
-                    },
-                },
-                message: 'Ride booked successfully. Selected driver has been notified.',
-            });
-        } catch (error: unknown) {
-            console.error('RIDE CREATION ERROR:', error);
-
-            const dbError = error as {
-                code?: string;
-                detail?: string;
-                hint?: string;
-                message?: string;
-            };
-
-            console.error('Database code:', dbError.code);
-            console.error('Database message:', dbError.message);
-            console.error('Database detail:', dbError.detail);
-            console.error('Database hint:', dbError.hint);
-
-            return res.status(500).json({
-                success: false,
-                message: 'Server error while creating ride.',
-                error: process.env.NODE_ENV === 'development'
-                    ? dbError.message
-                    : undefined,
-            });
-        }
-    },
-);
-
-/* ============================================================
-   4. POST /rides/request
-   Compatibility endpoint for older Flutter booking code.
-============================================================ */
-
-router.post(
-    '/rides/request',
-    verifyFirebaseToken,
-    async (req: AuthenticatedRequest, res: Response) => {
-        try {
-            const {
-                driver_id,
-                pickup,
-                destination,
-                ride_type,
-                estimated_fare,
-                pickup_address,
-                destination_address,
-            } = req.body;
-
-            const selectedDriverId = Number(driver_id);
-
-            if (
-                driver_id === null ||
-                driver_id === undefined ||
-                String(driver_id).trim() === '' ||
-                !Number.isInteger(selectedDriverId) ||
-                selectedDriverId <= 0
-            ) {
-                return res.status(400).json({
-                    success: false,
-                    message: 'Please select a valid driver.',
-                    code: 'DRIVER_NOT_SELECTED',
-                });
-            }
-
-            if (!isValidLocation(pickup) || !isValidLocation(destination)) {
-                return res.status(400).json({
-                    success: false,
-                    message: 'Valid pickup and destination are required.',
-                });
-            }
-
-            const uid = getAuthenticatedUid(req);
-
-            if (!uid) {
-                return res.status(401).json({
-                    success: false,
-                    message: 'Unauthenticated.',
-                });
-            }
-
-            const passengerResult = await pool.query(
-                `
-                SELECT id, full_name
-                FROM public.passengers
-                WHERE firebase_uid = $1
-                LIMIT 1
-                `,
+        const passengerQuery = compatibility
+            ? await client.query(
+                `SELECT id, full_name FROM public.passengers WHERE firebase_uid = $1 LIMIT 1 FOR UPDATE`,
                 [uid],
+            )
+            : await client.query(
+                `SELECT id, full_name FROM public.passengers WHERE id = $1 AND firebase_uid = $2 LIMIT 1 FOR UPDATE`,
+                [Number(body.passenger_id), uid],
             );
+        if (!passengerQuery.rows.length) {
+            await client.query('ROLLBACK');
+            return res.status(404).json({ success: false, message: 'Passenger profile not found.' });
+        }
+        passenger = passengerQuery.rows[0];
 
-            if (passengerResult.rows.length === 0) {
-                return res.status(404).json({
-                    success: false,
-                    message: 'Passenger profile not found.',
-                });
-            }
-
-            const passenger = passengerResult.rows[0];
-
-            const driverResult = await pool.query(
-                `
-                SELECT id, uid, full_name, fcm_token
-                FROM public.drivers
-                WHERE id = $1
-                  AND status = 'approved'
-                  AND is_online = true
-                  AND is_available = true
-                LIMIT 1
-                `,
-                [selectedDriverId],
-            );
-
-            if (driverResult.rows.length === 0) {
-                return res.status(409).json({
-                    success: false,
-                    message: 'Driver is no longer available.',
-                });
-            }
-
-            const driver = driverResult.rows[0];
-
-            const activeRide = await pool.query(
-                `
-                SELECT id
-                FROM public.rides
-                WHERE passenger_id = $1
-                  AND status IN ('requested', 'accepted', 'arrived', 'started')
-                LIMIT 1
-                `,
-                [passenger.id],
-            );
-
-            if (activeRide.rows.length > 0) {
-                return res.status(409).json({
-                    success: false,
-                    message: 'Passenger already has an active ride.',
-                    rideId: activeRide.rows[0].id,
-                });
-            }
-
-            const fare = toNumber(estimated_fare, 0) ?? 0;
-
-            if (fare < 0) {
-                return res.status(400).json({
-                    success: false,
-                    message: 'Fare cannot be negative.',
-                });
-            }
-
-            const rideType =
-                typeof ride_type === 'string' && ride_type.trim()
-                    ? ride_type.trim()
-                    : 'standard';
-
-            const result = await pool.query(
-                `
-                INSERT INTO public.rides (
-                    passenger_id,
-                    driver_id,
-                    pickup,
-                    destination,
-                    distance,
-                    duration,
-                    fare,
-                    payment_method,
-                    payment_status,
-                    status,
-                    ride_type,
-                    pickup_address,
-                    destination_address,
-                    driver_earnings,
-                    tegaara_commission,
-                    requested_at
-                )
-                VALUES (
-                    $1,
-                    $2,
-                    ST_SetSRID(ST_MakePoint($3, $4), 4326),
-                    ST_SetSRID(ST_MakePoint($5, $6), 4326),
-                    NULL,
-                    NULL,
-                    $7,
-                    'cash',
-                    'pending',
-                    'requested',
-                    $8,
-                    $9,
-                    $10,
-                    NULL,
-                    NULL,
-                    NOW()
-                )
-                RETURNING id
-                `,
-                [
-                    passenger.id,
-                    String(selectedDriverId),
-                    pickup.lng,
-                    pickup.lat,
-                    destination.lng,
-                    destination.lat,
-                    fare,
-                    rideType,
-                    pickup_address ?? null,
-                    destination_address ?? null,
-                ],
-            );
-
-            const rideId = result.rows[0].id;
-
-            if (driver.fcm_token) {
-                await sendRideNotificationToDriver(
-                    driver.fcm_token,
-                    {
-                        rideId: String(rideId),
-                        passengerId: String(passenger.id),
-                        passengerName: passenger.full_name || 'Passenger',
-                        pickupAddress: pickup_address || 'Pickup location',
-                        pickupLat: String(pickup.lat),
-                        pickupLng: String(pickup.lng),
-                        destinationAddress: destination_address || 'Destination',
-                        destLat: String(destination.lat),
-                        destLng: String(destination.lng),
-                        rideType,
-                        distanceKm: '0',
-                        durationMin: '0',
-                        fare: String(fare),
-                        driverEarnings: (fare * 0.90).toFixed(2),
-                    },
-                    passenger.full_name || 'Passenger',
-                    rideType,
-                );
-            }
-
-            return res.status(201).json({
-                success: true,
-                rideId,
-                message: 'Ride requested successfully.',
-            });
-        } catch (error) {
-            console.error('/rides/request error:', error);
-
-            return res.status(500).json({
-                success: false,
-                message: 'Server error while requesting ride.',
+        const active = await client.query(
+            `SELECT id, status, fare FROM public.rides
+             WHERE passenger_id = $1
+               AND (status IN ('requested','accepted','arrived','started')
+                    OR (status = 'completed' AND payment_status IS DISTINCT FROM 'paid'))
+             ORDER BY requested_at DESC LIMIT 1`,
+            [passenger.id],
+        );
+        if (active.rows.length) {
+            await client.query('ROLLBACK');
+            return res.status(409).json({
+                success: false, code: 'ACTIVE_RIDE_EXISTS',
+                message: active.rows[0].status === 'completed'
+                    ? 'Please pay for your completed ride before booking another ride.'
+                    : 'You already have an active ride.',
+                rideId: active.rows[0].id, rideStatus: active.rows[0].status,
+                fare: Number(active.rows[0].fare),
             });
         }
-    },
-);
+
+        const driverQuery = await client.query(
+            `SELECT id, uid, full_name, fcm_token FROM public.drivers
+             WHERE id = $1 AND status = 'approved' AND is_online = TRUE AND is_available = TRUE
+             LIMIT 1 FOR UPDATE`,
+            [driverId],
+        );
+        if (!driverQuery.rows.length) {
+            await client.query('ROLLBACK');
+            return res.status(409).json({ success: false, message: 'Driver is no longer available.' });
+        }
+        driver = driverQuery.rows[0];
+
+        const walletQuery = await client.query(
+            `SELECT id, balance, pending_balance FROM public.wallets
+             WHERE passenger_id = $1 LIMIT 1 FOR UPDATE`,
+            [passenger.id],
+        );
+        if (!walletQuery.rows.length) {
+            await client.query('ROLLBACK');
+            return res.status(402).json({ success: false, code: 'WALLET_NOT_FOUND', message: 'Create and top up your Tegaara wallet before booking.' });
+        }
+        const wallet = walletQuery.rows[0];
+        const balance = Number(wallet.balance) || 0;
+        const reserved = Number(wallet.pending_balance) || 0;
+        const available = Math.max(0, balance - reserved);
+        if (available + 0.001 < fare) {
+            await client.query('ROLLBACK');
+            return res.status(402).json({
+                success: false, code: 'INSUFFICIENT_WALLET_BALANCE',
+                message: 'Insufficient wallet balance. Top up the shortfall before booking.',
+                balance, reservedBalance: reserved, availableBalance: available,
+                required: fare, shortfall: Math.round((fare - available) * 100) / 100,
+            });
+        }
+
+        await client.query(
+            `UPDATE public.wallets
+             SET pending_balance = COALESCE(pending_balance, 0) + $1::numeric,
+                 updated_at = NOW()
+             WHERE id = $2`,
+            [fare, wallet.id],
+        );
+
+        const requestedDuration = toNumber(body.duration, null);
+        const duration = requestedDuration !== null && requestedDuration > 0
+            ? Math.min(Math.round(requestedDuration), 600)
+            : Math.max(1, Math.round((distanceKm / 25) * 60));
+
+        const inserted = await client.query(
+            `INSERT INTO public.rides (
+                passenger_id, driver_id, pickup, destination, distance, duration,
+                fare, payment_method, payment_status, status, ride_type,
+                pickup_address, destination_address, driver_earnings,
+                tegaara_commission, requested_at
+             ) VALUES (
+                $1, $2, ST_SetSRID(ST_MakePoint($3,$4),4326),
+                ST_SetSRID(ST_MakePoint($5,$6),4326), $7, $8,
+                $9, 'wallet', 'pending', 'requested', $10, $11, $12,
+                NULL, NULL, NOW()
+             ) RETURNING *`,
+            [passenger.id, String(driverId), pickup.lng, pickup.lat,
+            destination.lng, destination.lat, Number(distanceKm.toFixed(3)),
+                duration, fare, rideType, body.pickup_address ?? null,
+            body.destination_address ?? null],
+        );
+        ride = inserted.rows[0];
+        await client.query('COMMIT');
+    } catch (error) {
+        await client.query('ROLLBACK').catch(() => undefined);
+        throw error;
+    } finally {
+        client.release();
+    }
+
+    if (driver?.fcm_token && ride) {
+        await sendRideNotificationToDriver(
+            driver.fcm_token,
+            {
+                rideId: String(ride.id), passengerId: String(passenger.id),
+                passengerName: passenger.full_name || 'Passenger',
+                pickupAddress: body.pickup_address || 'Pickup location',
+                pickupLat: String(pickup.lat), pickupLng: String(pickup.lng),
+                destinationAddress: body.destination_address || 'Destination',
+                destLat: String(destination.lat), destLng: String(destination.lng),
+                rideType, distanceKm: String(Number(distanceKm.toFixed(2))),
+                durationMin: String(ride.duration), fare: String(fare),
+                driverEarnings: Math.max(0, fare - 2).toFixed(2),
+            }, passenger.full_name || 'Passenger', rideType,
+        );
+    }
+
+    return res.status(201).json({
+        success: true, rideId: ride.id, fare,
+        ride: {
+            ...ride,
+            pickup: { lat: pickup.lat, lng: pickup.lng },
+            destination: { lat: destination.lat, lng: destination.lng },
+        },
+        message: 'Ride booked successfully. The fare has been reserved and the selected driver has been notified.',
+    });
+}
+
+router.post('/rides', verifyFirebaseToken, async (req: AuthenticatedRequest, res: Response) => {
+    try {
+        return await createReservedRide(req, res, false);
+    } catch (error: any) {
+        console.error('RIDE CREATION ERROR:', error);
+        return res.status(500).json({ success: false, message: 'Server error while creating ride.' });
+    }
+});
+
+router.post('/rides/request', verifyFirebaseToken, async (req: AuthenticatedRequest, res: Response) => {
+    try {
+        return await createReservedRide(req, res, true);
+    } catch (error: any) {
+        console.error('/rides/request error:', error);
+        return res.status(500).json({ success: false, message: 'Server error while requesting ride.' });
+    }
+});
 
 /* ============================================================
    5. DRIVER PENDING RIDES
@@ -1465,10 +1170,9 @@ router.post(
             const updateResult = await pool.query(
                 `
                 UPDATE public.rides
-                SET
-                    status = 'accepted',
-                    driver_earnings = ROUND((fare * 0.90)::numeric, 2),
-                    tegaara_commission = ROUND((fare * 0.10)::numeric, 2)
+                SET status = 'accepted',
+                    driver_earnings = NULL,
+                    tegaara_commission = NULL
                 WHERE id = $1
                   AND status = 'requested'
                   AND driver_id = $2
@@ -1582,10 +1286,9 @@ router.post(
             const result = await pool.query(
                 `
                 UPDATE public.rides
-                SET
-                    status = 'accepted',
-                    driver_earnings = ROUND((fare * 0.90)::numeric, 2),
-                    tegaara_commission = ROUND((fare * 0.10)::numeric, 2)
+                SET status = 'accepted',
+                    driver_earnings = NULL,
+                    tegaara_commission = NULL
                 WHERE id = $1
                   AND status = 'requested'
                   AND driver_id = $2
@@ -2083,8 +1786,8 @@ router.post(
    17. COMPLETE RIDE
    POST /rides/:rideId/complete
 
-   Driver receives 90%.
-   Tegaara commission is 10%.
+   Ride completion does not settle payment. The wallet reservation remains
+   held until the passenger explicitly pays or the ride is cancelled.
 ============================================================ */
 
 router.post(
@@ -2119,8 +1822,8 @@ router.post(
                 SET
                     status = 'completed',
                     completed_at = NOW(),
-                    driver_earnings = ROUND((r.fare * 0.90)::numeric, 2),
-                    tegaara_commission = ROUND((r.fare * 0.10)::numeric, 2)
+                    driver_earnings = NULL,
+                    tegaara_commission = NULL
                 FROM public.drivers d
                 WHERE r.id = $1
                   AND r.driver_id = d.id::text
@@ -2191,87 +1894,55 @@ router.post(
     '/rides/:rideId/cancel',
     verifyFirebaseToken,
     async (req: AuthenticatedRequest, res: Response) => {
+        const client = await pool.connect();
         try {
             const rideId = validRideId(req.params.rideId);
             const uid = getAuthenticatedUid(req);
-            const reason = req.body.reason;
+            if (!rideId) return res.status(400).json({ success: false, message: 'Invalid ride ID.' });
+            if (!uid) return res.status(401).json({ success: false, message: 'Unauthenticated.' });
 
-            if (!rideId) {
-                return res.status(400).json({
-                    success: false,
-                    message: 'Invalid ride ID.',
-                });
-            }
-
-            if (!uid) {
-                return res.status(401).json({
-                    success: false,
-                    message: 'Unauthenticated.',
-                });
-            }
-
-            const result = await pool.query(
-                `
-                UPDATE public.rides r
-                SET status = 'cancelled'
-                WHERE r.id = $1
-                  AND r.status NOT IN ('completed', 'cancelled')
-                  AND (
-                      r.passenger_id = (
-                          SELECT p.id
-                          FROM public.passengers p
-                          WHERE p.firebase_uid = $2
-                          LIMIT 1
-                      )
-                      OR
-                      r.driver_id = (
-                          SELECT d.id::text
-                          FROM public.drivers d
-                          WHERE d.uid = $2
-                          LIMIT 1
-                      )
-                  )
-                RETURNING r.id, r.driver_id, r.status
-                `,
+            await client.query('BEGIN');
+            const rideResult = await client.query(
+                `SELECT r.id, r.passenger_id, r.driver_id, r.fare, r.status, r.payment_status
+                 FROM public.rides r
+                 WHERE r.id = $1
+                   AND (r.passenger_id = (SELECT id FROM public.passengers WHERE firebase_uid = $2 LIMIT 1)
+                        OR r.driver_id = (SELECT id::text FROM public.drivers WHERE uid = $2 LIMIT 1))
+                 LIMIT 1 FOR UPDATE`,
                 [rideId, uid],
             );
-
-            if (result.rows.length === 0) {
-                return res.status(403).json({
-                    success: false,
-                    message: 'Ride not found or cannot be cancelled.',
-                });
+            if (!rideResult.rows.length) {
+                await client.query('ROLLBACK');
+                return res.status(403).json({ success: false, message: 'Ride not found or cannot be cancelled.' });
+            }
+            const ride = rideResult.rows[0];
+            if (['completed', 'cancelled'].includes(String(ride.status))) {
+                await client.query('ROLLBACK');
+                return res.status(409).json({ success: false, message: 'Ride is already completed or cancelled.' });
             }
 
-            const cancelledRide = result.rows[0];
-
-            if (cancelledRide.driver_id) {
-                await pool.query(
-                    `
-                    UPDATE public.drivers
-                    SET is_available = true
-                    WHERE id = $1
-                    `,
-                    [cancelledRide.driver_id],
+            await client.query(`UPDATE public.rides SET status = 'cancelled' WHERE id = $1`, [rideId]);
+            if (ride.payment_status !== 'paid') {
+                await client.query(
+                    `UPDATE public.wallets
+                     SET pending_balance = GREATEST(COALESCE(pending_balance,0) - $1::numeric, 0),
+                         updated_at = NOW()
+                     WHERE passenger_id = $2`,
+                    [Number(ride.fare) || 0, ride.passenger_id],
                 );
             }
-
-            console.log(
-                `Ride ${rideId} cancelled. Reason: ${reason || 'Not specified'}`,
-            );
-
-            return res.status(200).json({
-                success: true,
-                ride: cancelledRide,
-                message: 'Ride cancelled successfully.',
-            });
+            if (ride.driver_id) {
+                await client.query(`UPDATE public.drivers SET is_available = TRUE WHERE id = $1`, [ride.driver_id]);
+            }
+            await client.query('COMMIT');
+            console.log(`Ride ${rideId} cancelled. Reason: ${req.body?.reason || 'Not specified'}`);
+            return res.status(200).json({ success: true, ride: { id: rideId, driver_id: ride.driver_id, status: 'cancelled' }, message: 'Ride cancelled and reserved wallet funds released.' });
         } catch (error) {
+            await client.query('ROLLBACK').catch(() => undefined);
             console.error('Cancel ride error:', error);
-
-            return res.status(500).json({
-                success: false,
-                message: 'Server error while cancelling ride.',
-            });
+            return res.status(500).json({ success: false, message: 'Server error while cancelling ride.' });
+        } finally {
+            client.release();
         }
     },
 );

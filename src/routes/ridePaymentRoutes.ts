@@ -252,7 +252,7 @@ router.post(
         });
       }
 
-      if (ride.payment_method && ride.payment_method !== 'cash') {
+      if (ride.payment_method && !['cash', 'wallet'].includes(String(ride.payment_method))) {
         await client.query('ROLLBACK');
 
         return res.status(409).json({
@@ -290,6 +290,13 @@ router.post(
                 paid_at = NOW()
           WHERE id = $1`,
         [id],
+      );
+      await client.query(
+        `UPDATE public.wallets
+            SET pending_balance = GREATEST(COALESCE(pending_balance,0) - $1::numeric, 0),
+                updated_at = NOW()
+          WHERE passenger_id = $2`,
+        [Number(ride.fare) || 0, ride.passenger_id],
       );
 
       await client.query('COMMIT');
@@ -944,12 +951,78 @@ router.post(
         ],
       );
 
+      const commission = Math.min(2.0, rideFare);
+      const driverEarnings = Math.max(0, rideFare - commission);
+      const driverResult = await client.query(
+        `SELECT id FROM public.drivers WHERE id = $1::bigint LIMIT 1`,
+        [row.driver_id],
+      );
+      if (!driverResult.rows.length) {
+        await client.query('ROLLBACK');
+        return res.status(503).json({
+          success: false,
+          code: 'DRIVER_ACCOUNT_NOT_FOUND',
+          paymentStatus: 'pending',
+          message: 'Payment was verified, but the driver account could not be located. Please contact support before retrying payment.',
+        });
+      }
+      const driverId = driverResult.rows[0].id;
+      const driverWalletResult = await client.query(
+        `SELECT id, balance FROM public.driver_wallets
+         WHERE driver_id = $1::bigint LIMIT 1 FOR UPDATE`,
+        [driverId],
+      );
+      if (!driverWalletResult.rows.length) {
+        await client.query('ROLLBACK');
+        return res.status(503).json({
+          success: false,
+          code: 'DRIVER_WALLET_NOT_FOUND',
+          paymentStatus: 'pending',
+          message: 'Payment was verified, but the driver wallet is not ready. Please contact support; do not pay again.',
+        });
+      }
+      const driverWallet = driverWalletResult.rows[0];
+      const driverBalanceBefore = Number(driverWallet.balance) || 0;
+      const driverBalanceAfter = Math.round((driverBalanceBefore + driverEarnings) * 100) / 100;
+      await client.query(
+        `UPDATE public.driver_wallets
+            SET balance = $1::numeric,
+                last_transaction_at = NOW(),
+                updated_at = NOW()
+          WHERE id = $2::bigint`,
+        [driverBalanceAfter, driverWallet.id],
+      );
+      await client.query(
+        `INSERT INTO public.driver_transactions (
+            driver_id, wallet_id, ride_id, amount, type, status,
+            balance_before, balance_after, transaction_reference,
+            description, metadata, created_at, updated_at
+         ) VALUES (
+            $1::bigint, $2::bigint, $3::integer, $4::numeric,
+            'ride_earning', 'completed', $5::numeric, $6::numeric,
+            $7::varchar, $8::text, $9::jsonb, NOW(), NOW()
+         )`,
+        [driverId, driverWallet.id, id, driverEarnings,
+          driverBalanceBefore, driverBalanceAfter, `RIDE-PAY-${reference}`,
+          `Earnings from ride #${id}`,
+          JSON.stringify({ ride_id: id, passenger_id: row.passenger_id, source: 'paystack_ride_payment', reference })],
+      );
+
       await client.query(
         `UPDATE public.rides
             SET payment_status = 'paid',
+                driver_earnings = $2::numeric,
+                tegaara_commission = $3::numeric,
                 paid_at = NOW()
           WHERE id = $1`,
-        [id],
+        [id, driverEarnings, commission],
+      );
+      await client.query(
+        `UPDATE public.wallets
+            SET pending_balance = GREATEST(COALESCE(pending_balance,0) - $1::numeric, 0),
+                updated_at = NOW()
+          WHERE passenger_id = $2`,
+        [rideFare, row.passenger_id],
       );
 
       await client.query('COMMIT');
@@ -966,6 +1039,8 @@ router.post(
         paymentStatus: 'paid',
         rideId: id,
         fare: rideFare,
+        driverEarnings,
+        tegaaraCommission: commission,
         reference,
       });
     } catch (error: any) {

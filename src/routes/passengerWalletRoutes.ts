@@ -519,14 +519,16 @@ export async function applySuccessfulPayment(
 
             const commission = Math.min(FLAT_COMMISSION, fare);
             const earnings = Math.max(0, fare - commission);
+            let driverUidForNotification: string | null = null;
 
             if (ride.driver_id) {
                 const driverResult = await client.query(
-                    `SELECT id FROM public.drivers
-                     WHERE uid = $1::varchar LIMIT 1`,
+                    `SELECT id, uid FROM public.drivers
+                     WHERE id = $1::bigint LIMIT 1`,
                     [ride.driver_id],
                 );
                 const driverId = driverResult.rows[0]?.id;
+                driverUidForNotification = driverResult.rows[0]?.uid ?? null;
 
                 if (driverId) {
                     const walletResult = await client.query(
@@ -586,6 +588,16 @@ export async function applySuccessfulPayment(
                 }
             }
 
+            // If this ride was booked with a wallet reservation, release the
+            // hold when a separately verified Paystack ride payment succeeds.
+            await client.query(
+                `UPDATE public.wallets
+                 SET pending_balance = GREATEST(COALESCE(pending_balance,0) - $1::numeric, 0),
+                     updated_at = NOW()
+                 WHERE passenger_id = $2::integer`,
+                [fare, ride.passenger_id],
+            );
+
             await client.query(
                 `UPDATE public.rides
                  SET payment_status = 'paid',
@@ -631,7 +643,7 @@ export async function applySuccessfulPayment(
             }
 
             notification = {
-                driverUid: ride.driver_id,
+                driverUid: driverUidForNotification,
                 rideId: Number(ride.id),
                 earnings,
                 fare,
@@ -1016,7 +1028,7 @@ router.post(
             const passenger = passengerResult.rows[0];
 
             const rideResult = await client.query(
-                `SELECT id, passenger_id, driver_id, fare, payment_status
+                `SELECT id, passenger_id, driver_id, fare, payment_status, status
                  FROM public.rides
                  WHERE id = $1::integer AND passenger_id = $2::integer
                  LIMIT 1 FOR UPDATE`,
@@ -1031,6 +1043,14 @@ router.post(
             }
 
             const ride = rideResult.rows[0];
+            if (ride.status !== 'completed') {
+                await client.query('ROLLBACK');
+                return res.status(409).json({
+                    success: false,
+                    code: 'RIDE_NOT_COMPLETED',
+                    message: 'You can pay for the ride after the driver marks it as completed.',
+                });
+            }
             if (ride.payment_status === 'paid') {
                 await client.query('ROLLBACK');
                 return res.json({
@@ -1057,7 +1077,7 @@ router.post(
             }
 
             const walletResult = await client.query(
-                `SELECT id, balance FROM public.wallets
+                `SELECT id, balance, pending_balance FROM public.wallets
                  WHERE passenger_id = $1::integer LIMIT 1 FOR UPDATE`,
                 [passenger.id],
             );
@@ -1071,41 +1091,49 @@ router.post(
 
             const wallet = walletResult.rows[0];
             const before = Number(wallet.balance) || 0;
-            if (before < fare) {
+            const reservedBefore = Number(wallet.pending_balance) || 0;
+            const hasThisRideReservation = reservedBefore + 0.001 >= fare;
+            const availableForUnreservedPayment = Math.max(0, before - reservedBefore);
+            if (before + 0.001 < fare || (!hasThisRideReservation && availableForUnreservedPayment + 0.001 < fare)) {
                 await client.query('ROLLBACK');
                 return res.status(402).json({
                     success: false,
                     code: 'INSUFFICIENT_WALLET_BALANCE',
-                    message: `Insufficient balance. You have GH₵${before.toFixed(
-                        2,
-                    )} but need GH₵${fare.toFixed(2)}.`,
+                    message: `Insufficient available balance. You have GH₵${availableForUnreservedPayment.toFixed(2)} available and need GH₵${fare.toFixed(2)}.`,
                     balance: before,
+                    reservedBalance: reservedBefore,
                     required: fare,
                 });
             }
 
             const after = Math.round((before - fare) * 100) / 100;
+            const reservedAfter = hasThisRideReservation
+                ? Math.max(0, Math.round((reservedBefore - fare) * 100) / 100)
+                : reservedBefore;
             const commission = Math.min(FLAT_COMMISSION, fare);
             const earnings = Math.max(0, fare - commission);
 
             await client.query(
                 `UPDATE public.wallets
                  SET balance = $1::numeric,
-                     total_spent = COALESCE(total_spent, 0) + $2::numeric,
+                     pending_balance = $2::numeric,
+                     total_spent = COALESCE(total_spent, 0) + $3::numeric,
                      last_transaction_at = NOW(),
                      updated_at = NOW()
-                 WHERE id = $3::bigint`,
-                [after, fare, wallet.id],
+                 WHERE id = $4::bigint`,
+                [after, reservedAfter, fare, wallet.id],
             );
 
             const driverResult = await client.query(
-                `SELECT id FROM public.drivers WHERE uid = $1::varchar LIMIT 1`,
+                `SELECT id, uid FROM public.drivers WHERE id = $1::bigint LIMIT 1`,
                 [ride.driver_id],
             );
             let driverBalance: number | null = null;
 
+            let driverUidForNotification: string | null = null;
             if (driverResult.rows.length) {
                 const driverId = driverResult.rows[0].id;
+                driverUidForNotification = driverResult.rows[0].uid ?? null;
                 const dwResult = await client.query(
                     `SELECT id, balance FROM public.driver_wallets
                      WHERE driver_id = $1::bigint LIMIT 1 FOR UPDATE`,
@@ -1193,7 +1221,7 @@ router.post(
             await client.query('COMMIT');
 
             void notifyDriverPaymentReceived(
-                ride.driver_id,
+                driverUidForNotification,
                 rideId,
                 earnings,
                 fare,
@@ -1290,10 +1318,10 @@ async function initializePayment(
         let amount = amountToGHS(amountInput);
 
         if (purpose === 'wallet_topup') {
-            if (amount <= 0 || amount > 10000) {
+            if (amount < 5 || amount > 10000) {
                 return res.status(400).json({
                     success: false,
-                    message: 'Enter a valid top-up amount.',
+                    message: 'Top-up amount must be at least GH₵5.00 and no more than GH₵10,000.00.',
                 });
             }
 
@@ -1317,7 +1345,7 @@ async function initializePayment(
             }
 
             const rideResult = await pool.query(
-                `SELECT id, fare, payment_status
+                `SELECT id, fare, payment_status, status
                  FROM public.rides
                  WHERE id = $1::integer AND passenger_id = $2::integer
                  LIMIT 1`,
@@ -1327,6 +1355,13 @@ async function initializePayment(
                 return res.status(404).json({
                     success: false,
                     message: 'Ride not found or does not belong to you.',
+                });
+            }
+            if (rideResult.rows[0].status !== 'completed') {
+                return res.status(409).json({
+                    success: false,
+                    code: 'RIDE_NOT_COMPLETED',
+                    message: 'Payment is available after ride completion.',
                 });
             }
             if (rideResult.rows[0].payment_status === 'paid') {
