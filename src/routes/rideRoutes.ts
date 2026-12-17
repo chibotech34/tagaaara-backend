@@ -531,14 +531,6 @@ async function createReservedRide(
     const pickup: LocationPoint = { lat: Number(body.pickup.lat), lng: Number(body.pickup.lng) };
     const destination: LocationPoint = { lat: Number(body.destination.lat), lng: Number(body.destination.lng) };
     const rideType = String(body.ride_type ?? 'standard').trim().toLowerCase() === 'premium' ? 'premium' : 'standard';
-    const paymentMethod = String(body.payment_method ?? 'wallet').trim().toLowerCase();
-    if (!['cash', 'wallet'].includes(paymentMethod)) {
-        return res.status(400).json({
-            success: false,
-            code: 'INVALID_PAYMENT_METHOD',
-            message: 'Choose cash or a pre-authorized Tegaara wallet payment.',
-        });
-    }
     const distanceKm = haversineKm(pickup, destination);
     if (!Number.isFinite(distanceKm) || distanceKm <= 0 || distanceKm > 250) {
         return res.status(400).json({ success: false, code: 'INVALID_DISTANCE', message: 'The pickup and destination distance is invalid.' });
@@ -548,6 +540,16 @@ async function createReservedRide(
     // and pricing constants used by the current Flutter screen. Never trust
     // fare/estimated_fare supplied by the client.
     const fare = calculateServerFare(distanceKm, rideType);
+    const paymentMethod = String(body.payment_method ?? body.paymentMethod ?? 'wallet')
+        .trim()
+        .toLowerCase();
+    if (!['wallet', 'cash'].includes(paymentMethod)) {
+        return res.status(400).json({
+            success: false,
+            code: 'INVALID_PAYMENT_METHOD',
+            message: 'Payment method must be wallet or cash.',
+        });
+    }
     const suppliedFare = toNumber(compatibility ? body.estimated_fare : body.fare, null);
     if (suppliedFare !== null && Math.abs(suppliedFare - fare) > 0.10) {
         return res.status(409).json({
@@ -613,9 +615,6 @@ async function createReservedRide(
         }
         driver = driverQuery.rows[0];
 
-        // Mobile Money is pre-authorized in Flutter by funding the Tegaara
-        // wallet first. Reserve the full fare atomically. Cash bookings bypass
-        // the wallet entirely and do not create a reservation.
         if (paymentMethod === 'wallet') {
             const walletQuery = await client.query(
                 `SELECT id, balance, pending_balance FROM public.wallets
@@ -624,11 +623,7 @@ async function createReservedRide(
             );
             if (!walletQuery.rows.length) {
                 await client.query('ROLLBACK');
-                return res.status(402).json({
-                    success: false,
-                    code: 'WALLET_NOT_FOUND',
-                    message: 'Create and top up your Tegaara wallet before booking with Mobile Money.',
-                });
+                return res.status(402).json({ success: false, code: 'WALLET_NOT_FOUND', message: 'Create and top up your Tegaara wallet before booking.' });
             }
             const wallet = walletQuery.rows[0];
             const balance = Number(wallet.balance) || 0;
@@ -637,14 +632,10 @@ async function createReservedRide(
             if (available + 0.001 < fare) {
                 await client.query('ROLLBACK');
                 return res.status(402).json({
-                    success: false,
-                    code: 'INSUFFICIENT_WALLET_BALANCE',
-                    message: 'Insufficient available wallet balance. Complete the Mobile Money top-up before booking.',
-                    balance,
-                    reservedBalance: reserved,
-                    availableBalance: available,
-                    required: fare,
-                    shortfall: Math.round((fare - available) * 100) / 100,
+                    success: false, code: 'INSUFFICIENT_WALLET_BALANCE',
+                    message: 'Insufficient wallet balance. Top up the shortfall before booking.',
+                    balance, reservedBalance: reserved, availableBalance: available,
+                    required: fare, shortfall: Math.round((fare - available) * 100) / 100,
                 });
             }
 
@@ -713,8 +704,8 @@ async function createReservedRide(
             destination: { lat: destination.lat, lng: destination.lng },
         },
         message: paymentMethod === 'wallet'
-            ? 'Ride booked successfully. The fare has been reserved in your Tegaara wallet and the selected driver has been notified.'
-            : 'Ride booked successfully. Pay the driver in cash after the ride.',
+            ? 'Ride booked successfully. The fare has been reserved and the selected driver has been notified.'
+            : 'Cash ride booked successfully. The selected driver has been notified.',
     });
 }
 
@@ -1809,8 +1800,8 @@ router.post(
    17. COMPLETE RIDE
    POST /rides/:rideId/complete
 
-   Ride completion does not settle payment. The wallet reservation remains
-   held until the passenger explicitly pays or the ride is cancelled.
+   Ride completion does not settle payment. Wallet reservations remain
+   held until payment or cancellation. Cash rides await driver confirmation.
 ============================================================ */
 
 router.post(
@@ -1909,7 +1900,348 @@ router.post(
 );
 
 /* ============================================================
-   18. CANCEL RIDE
+   18. CONFIRM CASH PAYMENT
+
+   POST /rides/:rideId/confirm-cash
+   Compatibility alias: POST /rides/:rideId/payment/cash/confirm
+
+   The driver confirms that the passenger physically paid cash.
+   Digital wallet balance is NOT credited. The driver keeps the cash,
+   while the GH₵2 flat commission is recorded as owed to Tegaara.
+============================================================ */
+
+const confirmCashPaymentHandler = async (
+    req: AuthenticatedRequest,
+    res: Response,
+) => {
+    const client = await pool.connect();
+
+    try {
+        const rideId = validRideId(req.params.rideId);
+        const uid = getAuthenticatedUid(req);
+
+        if (!rideId) {
+            return res.status(400).json({
+                success: false,
+                code: 'INVALID_RIDE_ID',
+                message: 'Invalid ride ID.',
+            });
+        }
+
+        if (!uid) {
+            return res.status(401).json({
+                success: false,
+                code: 'UNAUTHENTICATED',
+                message: 'Unauthenticated.',
+            });
+        }
+
+        await client.query('BEGIN');
+
+        // Lock the ride row so two simultaneous confirmations cannot
+        // credit the driver ledger or increase commission owed twice.
+        const rideResult = await client.query(
+            `
+            SELECT
+                r.id,
+                r.driver_id,
+                r.passenger_id,
+                r.fare,
+                r.status,
+                r.payment_method,
+                r.payment_status,
+                d.id AS numeric_driver_id,
+                d.uid AS driver_uid
+            FROM public.rides r
+            INNER JOIN public.drivers d
+                ON r.driver_id = d.id::text
+            WHERE r.id = $1
+              AND d.uid = $2
+            LIMIT 1
+            FOR UPDATE OF r
+            `,
+            [rideId, uid],
+        );
+
+        if (!rideResult.rows.length) {
+            await client.query('ROLLBACK');
+            return res.status(404).json({
+                success: false,
+                code: 'RIDE_NOT_FOUND',
+                message: 'Ride not found or it is not assigned to this driver.',
+            });
+        }
+
+        const ride = rideResult.rows[0];
+
+        if (ride.status !== 'completed') {
+            await client.query('ROLLBACK');
+            return res.status(409).json({
+                success: false,
+                code: 'RIDE_NOT_COMPLETED',
+                message: 'The ride must be completed before cash can be confirmed.',
+            });
+        }
+
+        if (ride.payment_status === 'paid') {
+            await client.query('COMMIT');
+            return res.status(200).json({
+                success: true,
+                alreadyPaid: true,
+                rideId,
+                paymentStatus: 'paid',
+                message: 'This ride has already been settled.',
+            });
+        }
+
+        if (String(ride.payment_method).toLowerCase() !== 'cash') {
+            await client.query('ROLLBACK');
+            return res.status(409).json({
+                success: false,
+                code: 'NOT_CASH_RIDE',
+                message: 'This ride was not booked with cash payment.',
+            });
+        }
+
+        const fare = Number(ride.fare);
+        const commission = 2.00;
+        if (!Number.isFinite(fare) || fare <= commission) {
+            await client.query('ROLLBACK');
+            return res.status(409).json({
+                success: false,
+                code: 'INVALID_RIDE_FARE',
+                message: 'The ride fare is invalid for cash settlement.',
+            });
+        }
+
+        const driverId = Number(ride.numeric_driver_id);
+        const driverEarnings = Math.round((fare - commission + Number.EPSILON) * 100) / 100;
+
+        // Ensure the driver wallet exists. Cash earnings are tracked in
+        // total_earnings and commission debt, not in withdrawable balance.
+        await client.query(
+            `
+            INSERT INTO public.driver_wallets (
+                driver_id,
+                balance,
+                pending_balance,
+                total_earnings,
+                total_withdrawn,
+                total_commission_paid,
+                amount_owed,
+                minimum_balance,
+                last_transaction_at,
+                created_at,
+                updated_at
+            )
+            VALUES ($1, 0, 0, 0, 0, 0, 0, 100.00, NULL, NOW(), NOW())
+            ON CONFLICT (driver_id) DO NOTHING
+            `,
+            [driverId],
+        );
+
+        const walletResult = await client.query(
+            `
+            SELECT
+                id,
+                balance,
+                total_earnings,
+                amount_owed
+            FROM public.driver_wallets
+            WHERE driver_id = $1
+            LIMIT 1
+            FOR UPDATE
+            `,
+            [driverId],
+        );
+
+        if (!walletResult.rows.length) {
+            throw new Error(`Driver wallet could not be created for driver ${driverId}.`);
+        }
+
+        const driverWallet = walletResult.rows[0];
+        const digitalBalance = Number(driverWallet.balance) || 0;
+
+        // Insert both ledger records before changing totals. The unique
+        // (ride_id, type) index plus the ride row lock makes this idempotent.
+        const earningTransaction = await client.query(
+            `
+            INSERT INTO public.driver_transactions (
+                driver_id,
+                wallet_id,
+                ride_id,
+                amount,
+                type,
+                status,
+                payment_method,
+                provider,
+                provider_reference,
+                transaction_reference,
+                balance_before,
+                balance_after,
+                description,
+                metadata,
+                created_at,
+                updated_at
+            )
+            VALUES (
+                $1, $2, $3, $4,
+                'ride_earning', 'completed',
+                'cash', NULL, NULL, $5,
+                $6, $6,
+                $7,
+                $8::jsonb,
+                NOW(), NOW()
+            )
+            ON CONFLICT (ride_id, type) DO NOTHING
+            RETURNING id
+            `,
+            [
+                driverId,
+                driverWallet.id,
+                rideId,
+                driverEarnings,
+                `TEG-CASH-RIDE-${rideId}-EARNING`,
+                digitalBalance,
+                `Cash ride earning for ride #${rideId}. Driver received cash directly; no digital balance was credited.`,
+                JSON.stringify({
+                    payment_method: 'cash',
+                    settlement: 'driver_confirmed_cash',
+                    fare,
+                    driver_earnings: driverEarnings,
+                    tegaara_commission: commission,
+                }),
+            ],
+        );
+
+        if (earningTransaction.rows.length !== 1) {
+            throw new Error(`A ride_earning ledger entry already exists for ride ${rideId} while the ride is still unpaid.`);
+        }
+
+        const commissionTransaction = await client.query(
+            `
+            INSERT INTO public.driver_transactions (
+                driver_id,
+                wallet_id,
+                ride_id,
+                amount,
+                type,
+                status,
+                payment_method,
+                provider,
+                provider_reference,
+                transaction_reference,
+                balance_before,
+                balance_after,
+                description,
+                metadata,
+                created_at,
+                updated_at
+            )
+            VALUES (
+                $1, $2, $3, $4,
+                'commission', 'pending',
+                'cash', NULL, NULL, $5,
+                $6, $6,
+                $7,
+                $8::jsonb,
+                NOW(), NOW()
+            )
+            ON CONFLICT (ride_id, type) DO NOTHING
+            RETURNING id
+            `,
+            [
+                driverId,
+                driverWallet.id,
+                rideId,
+                commission,
+                `TEG-CASH-RIDE-${rideId}-COMMISSION`,
+                digitalBalance,
+                `Tegaara flat commission owed for cash ride #${rideId}.`,
+                JSON.stringify({
+                    payment_method: 'cash',
+                    settlement: 'commission_owed',
+                    fare,
+                    driver_earnings: driverEarnings,
+                    commission,
+                }),
+            ],
+        );
+
+        if (commissionTransaction.rows.length !== 1) {
+            throw new Error(`A commission ledger entry already exists for ride ${rideId} while the ride is still unpaid.`);
+        }
+
+        await client.query(
+            `
+            UPDATE public.driver_wallets
+            SET total_earnings = COALESCE(total_earnings, 0) + $1::numeric,
+                amount_owed = COALESCE(amount_owed, 0) + $2::numeric,
+                last_transaction_at = NOW(),
+                updated_at = NOW()
+            WHERE id = $3
+            `,
+            [driverEarnings, commission, driverWallet.id],
+        );
+
+        const settledRide = await client.query(
+            `
+            UPDATE public.rides
+            SET payment_status = 'paid',
+                paid_at = NOW(),
+                driver_earnings = $2,
+                tegaara_commission = $3
+            WHERE id = $1
+              AND payment_status IS DISTINCT FROM 'paid'
+            RETURNING id, fare, payment_method, payment_status,
+                      driver_earnings, tegaara_commission, paid_at
+            `,
+            [rideId, driverEarnings, commission],
+        );
+
+        if (!settledRide.rows.length) {
+            throw new Error(`Ride ${rideId} could not be marked paid during cash settlement.`);
+        }
+
+        await client.query('COMMIT');
+
+        return res.status(200).json({
+            success: true,
+            ride: settledRide.rows[0],
+            driverEarnings,
+            commissionOwed: commission,
+            digitalBalanceCredited: 0,
+            message: 'Cash payment confirmed. Driver earnings and commission owed have been recorded.',
+        });
+    } catch (error) {
+        await client.query('ROLLBACK').catch(() => undefined);
+        console.error('Cash payment confirmation error:', error);
+
+        return res.status(500).json({
+            success: false,
+            code: 'CASH_SETTLEMENT_FAILED',
+            message: 'Server error while confirming cash payment.',
+        });
+    } finally {
+        client.release();
+    }
+};
+
+router.post(
+    '/rides/:rideId/confirm-cash',
+    verifyFirebaseToken,
+    confirmCashPaymentHandler,
+);
+
+// Backwards-compatible alias for Flutter clients using the payment sub-route.
+router.post(
+    '/rides/:rideId/payment/cash/confirm',
+    verifyFirebaseToken,
+    confirmCashPaymentHandler,
+);
+
+/* ============================================================
+   19. CANCEL RIDE
    POST /rides/:rideId/cancel
 ============================================================ */
 
@@ -1926,7 +2258,7 @@ router.post(
 
             await client.query('BEGIN');
             const rideResult = await client.query(
-                `SELECT r.id, r.passenger_id, r.driver_id, r.fare, r.status, r.payment_status, r.payment_method
+                `SELECT r.id, r.passenger_id, r.driver_id, r.fare, r.status, r.payment_method, r.payment_status
                  FROM public.rides r
                  WHERE r.id = $1
                    AND (r.passenger_id = (SELECT id FROM public.passengers WHERE firebase_uid = $2 LIMIT 1)
@@ -1945,7 +2277,7 @@ router.post(
             }
 
             await client.query(`UPDATE public.rides SET status = 'cancelled' WHERE id = $1`, [rideId]);
-            if (ride.payment_status !== 'paid' && ride.payment_method === 'wallet') {
+            if (ride.payment_method === 'wallet' && ride.payment_status !== 'paid') {
                 await client.query(
                     `UPDATE public.wallets
                      SET pending_balance = GREATEST(COALESCE(pending_balance,0) - $1::numeric, 0),
@@ -1960,9 +2292,11 @@ router.post(
             await client.query('COMMIT');
             console.log(`Ride ${rideId} cancelled. Reason: ${req.body?.reason || 'Not specified'}`);
             return res.status(200).json({
-                success: true, ride: { id: rideId, driver_id: ride.driver_id, status: 'cancelled' }, message: ride.payment_method === 'wallet'
+                success: true,
+                ride: { id: rideId, driver_id: ride.driver_id, status: 'cancelled' },
+                message: ride.payment_method === 'wallet' && ride.payment_status !== 'paid'
                     ? 'Ride cancelled and reserved wallet funds released.'
-                    : 'Ride cancelled.'
+                    : 'Ride cancelled successfully.',
             });
         } catch (error) {
             await client.query('ROLLBACK').catch(() => undefined);
