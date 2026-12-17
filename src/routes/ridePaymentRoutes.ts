@@ -291,13 +291,17 @@ router.post(
           WHERE id = $1`,
         [id],
       );
-      await client.query(
-        `UPDATE public.wallets
-            SET pending_balance = GREATEST(COALESCE(pending_balance,0) - $1::numeric, 0),
-                updated_at = NOW()
-          WHERE passenger_id = $2`,
-        [Number(ride.fare) || 0, ride.passenger_id],
-      );
+      // Cash rides never reserve wallet funds. Only release the reservation
+      // for a legacy wallet-backed ride confirmed through this endpoint.
+      if (String(ride.payment_method) === 'wallet') {
+        await client.query(
+          `UPDATE public.wallets
+              SET pending_balance = GREATEST(COALESCE(pending_balance,0) - $1::numeric, 0),
+                  updated_at = NOW()
+            WHERE passenger_id = $2`,
+          [Number(ride.fare) || 0, ride.passenger_id],
+        );
+      }
 
       await client.query('COMMIT');
 

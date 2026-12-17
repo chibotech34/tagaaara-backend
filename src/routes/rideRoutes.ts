@@ -531,6 +531,14 @@ async function createReservedRide(
     const pickup: LocationPoint = { lat: Number(body.pickup.lat), lng: Number(body.pickup.lng) };
     const destination: LocationPoint = { lat: Number(body.destination.lat), lng: Number(body.destination.lng) };
     const rideType = String(body.ride_type ?? 'standard').trim().toLowerCase() === 'premium' ? 'premium' : 'standard';
+    const paymentMethod = String(body.payment_method ?? 'wallet').trim().toLowerCase();
+    if (!['cash', 'wallet'].includes(paymentMethod)) {
+        return res.status(400).json({
+            success: false,
+            code: 'INVALID_PAYMENT_METHOD',
+            message: 'Choose cash or a pre-authorized Tegaara wallet payment.',
+        });
+    }
     const distanceKm = haversineKm(pickup, destination);
     if (!Number.isFinite(distanceKm) || distanceKm <= 0 || distanceKm > 250) {
         return res.status(400).json({ success: false, code: 'INVALID_DISTANCE', message: 'The pickup and destination distance is invalid.' });
@@ -605,36 +613,49 @@ async function createReservedRide(
         }
         driver = driverQuery.rows[0];
 
-        const walletQuery = await client.query(
-            `SELECT id, balance, pending_balance FROM public.wallets
-             WHERE passenger_id = $1 LIMIT 1 FOR UPDATE`,
-            [passenger.id],
-        );
-        if (!walletQuery.rows.length) {
-            await client.query('ROLLBACK');
-            return res.status(402).json({ success: false, code: 'WALLET_NOT_FOUND', message: 'Create and top up your Tegaara wallet before booking.' });
-        }
-        const wallet = walletQuery.rows[0];
-        const balance = Number(wallet.balance) || 0;
-        const reserved = Number(wallet.pending_balance) || 0;
-        const available = Math.max(0, balance - reserved);
-        if (available + 0.001 < fare) {
-            await client.query('ROLLBACK');
-            return res.status(402).json({
-                success: false, code: 'INSUFFICIENT_WALLET_BALANCE',
-                message: 'Insufficient wallet balance. Top up the shortfall before booking.',
-                balance, reservedBalance: reserved, availableBalance: available,
-                required: fare, shortfall: Math.round((fare - available) * 100) / 100,
-            });
-        }
+        // Mobile Money is pre-authorized in Flutter by funding the Tegaara
+        // wallet first. Reserve the full fare atomically. Cash bookings bypass
+        // the wallet entirely and do not create a reservation.
+        if (paymentMethod === 'wallet') {
+            const walletQuery = await client.query(
+                `SELECT id, balance, pending_balance FROM public.wallets
+                 WHERE passenger_id = $1 LIMIT 1 FOR UPDATE`,
+                [passenger.id],
+            );
+            if (!walletQuery.rows.length) {
+                await client.query('ROLLBACK');
+                return res.status(402).json({
+                    success: false,
+                    code: 'WALLET_NOT_FOUND',
+                    message: 'Create and top up your Tegaara wallet before booking with Mobile Money.',
+                });
+            }
+            const wallet = walletQuery.rows[0];
+            const balance = Number(wallet.balance) || 0;
+            const reserved = Number(wallet.pending_balance) || 0;
+            const available = Math.max(0, balance - reserved);
+            if (available + 0.001 < fare) {
+                await client.query('ROLLBACK');
+                return res.status(402).json({
+                    success: false,
+                    code: 'INSUFFICIENT_WALLET_BALANCE',
+                    message: 'Insufficient available wallet balance. Complete the Mobile Money top-up before booking.',
+                    balance,
+                    reservedBalance: reserved,
+                    availableBalance: available,
+                    required: fare,
+                    shortfall: Math.round((fare - available) * 100) / 100,
+                });
+            }
 
-        await client.query(
-            `UPDATE public.wallets
-             SET pending_balance = COALESCE(pending_balance, 0) + $1::numeric,
-                 updated_at = NOW()
-             WHERE id = $2`,
-            [fare, wallet.id],
-        );
+            await client.query(
+                `UPDATE public.wallets
+                 SET pending_balance = COALESCE(pending_balance, 0) + $1::numeric,
+                     updated_at = NOW()
+                 WHERE id = $2`,
+                [fare, wallet.id],
+            );
+        }
 
         const requestedDuration = toNumber(body.duration, null);
         const duration = requestedDuration !== null && requestedDuration > 0
@@ -650,12 +671,12 @@ async function createReservedRide(
              ) VALUES (
                 $1, $2, ST_SetSRID(ST_MakePoint($3,$4),4326),
                 ST_SetSRID(ST_MakePoint($5,$6),4326), $7, $8,
-                $9, 'wallet', 'pending', 'requested', $10, $11, $12,
+                $9, $10, 'pending', 'requested', $11, $12, $13,
                 NULL, NULL, NOW()
              ) RETURNING *`,
             [passenger.id, String(driverId), pickup.lng, pickup.lat,
             destination.lng, destination.lat, Number(distanceKm.toFixed(3)),
-                duration, fare, rideType, body.pickup_address ?? null,
+                duration, fare, paymentMethod, rideType, body.pickup_address ?? null,
             body.destination_address ?? null],
         );
         ride = inserted.rows[0];
@@ -691,7 +712,9 @@ async function createReservedRide(
             pickup: { lat: pickup.lat, lng: pickup.lng },
             destination: { lat: destination.lat, lng: destination.lng },
         },
-        message: 'Ride booked successfully. The fare has been reserved and the selected driver has been notified.',
+        message: paymentMethod === 'wallet'
+            ? 'Ride booked successfully. The fare has been reserved in your Tegaara wallet and the selected driver has been notified.'
+            : 'Ride booked successfully. Pay the driver in cash after the ride.',
     });
 }
 
@@ -1903,7 +1926,7 @@ router.post(
 
             await client.query('BEGIN');
             const rideResult = await client.query(
-                `SELECT r.id, r.passenger_id, r.driver_id, r.fare, r.status, r.payment_status
+                `SELECT r.id, r.passenger_id, r.driver_id, r.fare, r.status, r.payment_status, r.payment_method
                  FROM public.rides r
                  WHERE r.id = $1
                    AND (r.passenger_id = (SELECT id FROM public.passengers WHERE firebase_uid = $2 LIMIT 1)
@@ -1922,7 +1945,7 @@ router.post(
             }
 
             await client.query(`UPDATE public.rides SET status = 'cancelled' WHERE id = $1`, [rideId]);
-            if (ride.payment_status !== 'paid') {
+            if (ride.payment_status !== 'paid' && ride.payment_method === 'wallet') {
                 await client.query(
                     `UPDATE public.wallets
                      SET pending_balance = GREATEST(COALESCE(pending_balance,0) - $1::numeric, 0),
@@ -1936,7 +1959,11 @@ router.post(
             }
             await client.query('COMMIT');
             console.log(`Ride ${rideId} cancelled. Reason: ${req.body?.reason || 'Not specified'}`);
-            return res.status(200).json({ success: true, ride: { id: rideId, driver_id: ride.driver_id, status: 'cancelled' }, message: 'Ride cancelled and reserved wallet funds released.' });
+            return res.status(200).json({
+                success: true, ride: { id: rideId, driver_id: ride.driver_id, status: 'cancelled' }, message: ride.payment_method === 'wallet'
+                    ? 'Ride cancelled and reserved wallet funds released.'
+                    : 'Ride cancelled.'
+            });
         } catch (error) {
             await client.query('ROLLBACK').catch(() => undefined);
             console.error('Cancel ride error:', error);
