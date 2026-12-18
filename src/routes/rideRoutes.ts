@@ -2243,6 +2243,14 @@ router.post(
 /* ============================================================
    19. CANCEL RIDE
    POST /rides/:rideId/cancel
+
+   Supports:
+   - Passenger cancellation
+   - Assigned driver cancellation
+   - Firebase UID ownership verification
+   - Wallet reservation release
+   - Driver availability restoration
+   - Transaction-safe cancellation
 ============================================================ */
 
 router.post(
@@ -2250,58 +2258,225 @@ router.post(
     verifyFirebaseToken,
     async (req: AuthenticatedRequest, res: Response) => {
         const client = await pool.connect();
+
         try {
             const rideId = validRideId(req.params.rideId);
             const uid = getAuthenticatedUid(req);
-            if (!rideId) return res.status(400).json({ success: false, message: 'Invalid ride ID.' });
-            if (!uid) return res.status(401).json({ success: false, message: 'Unauthenticated.' });
+
+            if (!rideId) {
+                return res.status(400).json({
+                    success: false,
+                    code: 'INVALID_RIDE_ID',
+                    message: 'Invalid ride ID.',
+                });
+            }
+
+            if (!uid) {
+                return res.status(401).json({
+                    success: false,
+                    code: 'UNAUTHENTICATED',
+                    message: 'Unauthenticated.',
+                });
+            }
 
             await client.query('BEGIN');
+
+            /*
+             * Fetch the ride and its actual passenger/driver Firebase UIDs.
+             * Lock the ride to prevent simultaneous cancellation/payment.
+             */
             const rideResult = await client.query(
-                `SELECT r.id, r.passenger_id, r.driver_id, r.fare, r.status, r.payment_method, r.payment_status
-                 FROM public.rides r
-                 WHERE r.id = $1
-                   AND (r.passenger_id = (SELECT id FROM public.passengers WHERE firebase_uid = $2 LIMIT 1)
-                        OR r.driver_id = (SELECT id::text FROM public.drivers WHERE uid = $2 LIMIT 1))
-                 LIMIT 1 FOR UPDATE`,
-                [rideId, uid],
+                `
+                SELECT
+                    r.id,
+                    r.passenger_id,
+                    r.driver_id,
+                    r.fare,
+                    r.status,
+                    r.payment_method,
+                    r.payment_status,
+
+                    p.firebase_uid AS passenger_uid,
+
+                    d.id AS numeric_driver_id,
+                    d.uid AS driver_uid
+
+                FROM public.rides r
+
+                LEFT JOIN public.passengers p
+                    ON p.id = r.passenger_id
+
+                LEFT JOIN public.drivers d
+                    ON r.driver_id = d.id::text
+
+                WHERE r.id = $1
+
+                LIMIT 1
+
+                FOR UPDATE OF r
+                `,
+                [rideId],
             );
-            if (!rideResult.rows.length) {
+
+            // First distinguish a nonexistent ride.
+            if (rideResult.rows.length === 0) {
                 await client.query('ROLLBACK');
-                return res.status(403).json({ success: false, message: 'Ride not found or cannot be cancelled.' });
-            }
-            const ride = rideResult.rows[0];
-            if (['completed', 'cancelled'].includes(String(ride.status))) {
-                await client.query('ROLLBACK');
-                return res.status(409).json({ success: false, message: 'Ride is already completed or cancelled.' });
+
+                return res.status(404).json({
+                    success: false,
+                    code: 'RIDE_NOT_FOUND',
+                    message: 'The requested ride does not exist.',
+                });
             }
 
-            await client.query(`UPDATE public.rides SET status = 'cancelled' WHERE id = $1`, [rideId]);
-            if (ride.payment_method === 'wallet' && ride.payment_status !== 'paid') {
+            const ride = rideResult.rows[0];
+
+            /*
+             * Verify that the authenticated Firebase user owns this ride
+             * either as the passenger or as the assigned driver.
+             */
+            const isPassenger = ride.passenger_uid === uid;
+            const isDriver = ride.driver_uid === uid;
+
+            if (!isPassenger && !isDriver) {
+                await client.query('ROLLBACK');
+
+                console.warn('Ride cancellation ownership mismatch:', {
+                    rideId,
+                    authenticatedUid: uid,
+                    passengerUid: ride.passenger_uid,
+                    driverUid: ride.driver_uid,
+                });
+
+                return res.status(403).json({
+                    success: false,
+                    code: 'RIDE_ACCESS_DENIED',
+                    message: 'You are not authorized to cancel this ride.',
+                });
+            }
+
+            // Prevent cancellation after completion or previous cancellation.
+            if (['completed', 'cancelled'].includes(
+                String(ride.status).toLowerCase(),
+            )) {
+                await client.query('ROLLBACK');
+
+                return res.status(409).json({
+                    success: false,
+                    code: 'RIDE_CANNOT_BE_CANCELLED',
+                    message: 'This ride is already completed or cancelled.',
+                    status: ride.status,
+                });
+            }
+
+            /*
+             * Update ride status.
+             */
+            const updateResult = await client.query(
+                `
+                UPDATE public.rides
+                SET status = 'cancelled'
+                WHERE id = $1
+                  AND status NOT IN ('completed', 'cancelled')
+                RETURNING id, status
+                `,
+                [rideId],
+            );
+
+            if (updateResult.rows.length === 0) {
+                await client.query('ROLLBACK');
+
+                return res.status(409).json({
+                    success: false,
+                    code: 'RIDE_CANCELLATION_FAILED',
+                    message: 'The ride could not be cancelled.',
+                });
+            }
+
+            /*
+             * Release reserved passenger wallet funds.
+             * Cash rides do not have a wallet reservation.
+             */
+            const isWalletRide =
+                String(ride.payment_method).toLowerCase() === 'wallet';
+
+            const isUnpaid = ride.payment_status !== 'paid';
+
+            if (isWalletRide && isUnpaid) {
                 await client.query(
-                    `UPDATE public.wallets
-                     SET pending_balance = GREATEST(COALESCE(pending_balance,0) - $1::numeric, 0),
-                         updated_at = NOW()
-                     WHERE passenger_id = $2`,
-                    [Number(ride.fare) || 0, ride.passenger_id],
+                    `
+                    UPDATE public.wallets
+                    SET
+                        pending_balance = GREATEST(
+                            COALESCE(pending_balance, 0) - $1::numeric,
+                            0
+                        ),
+                        updated_at = NOW()
+                    WHERE passenger_id = $2
+                    `,
+                    [
+                        Number(ride.fare) || 0,
+                        ride.passenger_id,
+                    ],
                 );
             }
-            if (ride.driver_id) {
-                await client.query(`UPDATE public.drivers SET is_available = TRUE WHERE id = $1`, [ride.driver_id]);
+
+            /*
+             * Make the assigned driver available again.
+             * Use the numeric driver ID from the joined driver record.
+             */
+            if (ride.numeric_driver_id) {
+                await client.query(
+                    `
+                    UPDATE public.drivers
+                    SET is_available = TRUE
+                    WHERE id = $1
+                    `,
+                    [ride.numeric_driver_id],
+                );
             }
+
             await client.query('COMMIT');
-            console.log(`Ride ${rideId} cancelled. Reason: ${req.body?.reason || 'Not specified'}`);
+
+            const reason =
+                typeof req.body?.reason === 'string'
+                    ? req.body.reason.trim()
+                    : 'Not specified';
+
+            console.log('Ride cancelled successfully:', {
+                rideId,
+                cancelledBy: isPassenger ? 'passenger' : 'driver',
+                uid,
+                reason,
+            });
+
             return res.status(200).json({
                 success: true,
-                ride: { id: rideId, driver_id: ride.driver_id, status: 'cancelled' },
-                message: ride.payment_method === 'wallet' && ride.payment_status !== 'paid'
-                    ? 'Ride cancelled and reserved wallet funds released.'
-                    : 'Ride cancelled successfully.',
+                ride: {
+                    id: rideId,
+                    passenger_id: ride.passenger_id,
+                    driver_id: ride.driver_id,
+                    status: 'cancelled',
+                },
+                cancelledBy: isPassenger ? 'passenger' : 'driver',
+                walletFundsReleased: isWalletRide && isUnpaid,
+                message:
+                    isWalletRide && isUnpaid
+                        ? 'Ride cancelled and reserved wallet funds released successfully.'
+                        : 'Ride cancelled successfully.',
             });
+
         } catch (error) {
             await client.query('ROLLBACK').catch(() => undefined);
+
             console.error('Cancel ride error:', error);
-            return res.status(500).json({ success: false, message: 'Server error while cancelling ride.' });
+
+            return res.status(500).json({
+                success: false,
+                code: 'CANCEL_RIDE_SERVER_ERROR',
+                message: 'Server error while cancelling ride.',
+            });
+
         } finally {
             client.release();
         }
