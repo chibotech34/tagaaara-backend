@@ -1,4 +1,3 @@
-// routes/notificationRoutes.ts
 
 import {
     Router,
@@ -12,11 +11,9 @@ import { firebaseAuth } from '../config/firebase';
 
 const router = Router();
 
-/*
-|--------------------------------------------------------------------------
-| Types
-|--------------------------------------------------------------------------
-*/
+/* ==========================================================================
+ * TYPES
+ * ========================================================================== */
 
 interface DecodedFirebaseToken {
     uid: string;
@@ -28,11 +25,22 @@ interface AuthedRequest extends Request {
     decodedToken?: DecodedFirebaseToken;
 }
 
-/*
-|--------------------------------------------------------------------------
-| Firebase ID Token middleware (same shape as driverRoutes.ts)
-|--------------------------------------------------------------------------
-*/
+type UserRole = 'driver' | 'passenger';
+
+type NotificationOwner =
+    | {
+        role: 'driver';
+        uid: string;
+        id: number;
+    }
+    | {
+        role: 'passenger';
+        uid: string;
+    };
+
+/* ==========================================================================
+ * FIREBASE AUTHENTICATION
+ * ========================================================================== */
 
 const verifyFirebaseToken = async (
     req: AuthedRequest,
@@ -41,10 +49,7 @@ const verifyFirebaseToken = async (
 ): Promise<void> => {
     const authHeader = req.headers.authorization;
 
-    if (
-        !authHeader ||
-        !authHeader.startsWith('Bearer ')
-    ) {
+    if (!authHeader || !authHeader.startsWith('Bearer ')) {
         res.status(401).json({
             success: false,
             message:
@@ -54,9 +59,7 @@ const verifyFirebaseToken = async (
         return;
     }
 
-    const token = authHeader
-        .substring('Bearer '.length)
-        .trim();
+    const token = authHeader.substring('Bearer '.length).trim();
 
     if (!token) {
         res.status(401).json({
@@ -79,7 +82,7 @@ const verifyFirebaseToken = async (
         next();
     } catch (error: unknown) {
         console.error(
-            '❌ Notification route token verification failed:',
+            'Notification route token verification failed:',
             error,
         );
 
@@ -113,37 +116,154 @@ const verifyFirebaseToken = async (
     }
 };
 
-/*
-|--------------------------------------------------------------------------
-| Helper: resolve the numeric driver id from the Firebase UID
-|--------------------------------------------------------------------------
-|
-| driver_notifications.driver_id references public.drivers.id (numeric PK).
-| The authenticated identity is a Firebase UID, so we must translate.
-|
-*/
+/* ==========================================================================
+ * RESOLVE AUTHENTICATED NOTIFICATION OWNER
+ * ========================================================================== */
 
-const resolveDriverId = async (
-    uid: string,
-): Promise<number | null> => {
-    const r = await pool.query(
-        `
-        SELECT id
-        FROM public.drivers
-        WHERE uid = $1
-        LIMIT 1
-        `,
-        [uid],
-    );
+/**
+ * Passenger notifications:
+ *   public.alerts.user_id = Firebase UID
+ *
+ * Driver notifications:
+ *   public.driver_notifications.driver_id = public.drivers.id
+ *
+ * The optional X-User-Role header is only a role selector.
+ * It is never trusted without checking database membership.
+ *
+ * If the UID belongs to only one role, that role is selected
+ * automatically. If it belongs to both, the client must send
+ * X-User-Role: passenger OR X-User-Role: driver.
+ */
 
-    return r.rows[0]?.id ?? null;
+const resolveNotificationOwner = async (
+    req: AuthedRequest,
+    res: Response,
+): Promise<NotificationOwner | null> => {
+    const uid = req.decodedToken?.uid;
+
+    if (!uid) {
+        res.status(401).json({
+            success: false,
+            message: 'Authenticated user not found.',
+            code: 'AUTH_USER_MISSING',
+        });
+        return null;
+    }
+
+    const requestedRoleHeader = req.get('X-User-Role')?.trim().toLowerCase();
+
+    let requestedRole: UserRole | null = null;
+
+    if (requestedRoleHeader) {
+        if (
+            requestedRoleHeader !== 'driver' &&
+            requestedRoleHeader !== 'passenger'
+        ) {
+            res.status(400).json({
+                success: false,
+                message: 'X-User-Role must be driver or passenger.',
+                code: 'INVALID_USER_ROLE',
+            });
+            return null;
+        }
+
+        requestedRole = requestedRoleHeader as UserRole;
+    }
+
+    const [driverResult, passengerResult] = await Promise.all([
+        pool.query(
+            `
+            SELECT id
+            FROM public.drivers
+            WHERE uid = $1
+            LIMIT 1
+            `,
+            [uid],
+        ),
+        pool.query(
+            `
+            SELECT id
+            FROM public.passengers
+            WHERE firebase_uid = $1
+            LIMIT 1
+            `,
+            [uid],
+        ),
+    ]);
+
+    const driver = driverResult.rows[0];
+    const passenger = passengerResult.rows[0];
+
+    if (requestedRole === 'driver') {
+        if (!driver) {
+            res.status(404).json({
+                success: false,
+                message: 'Driver account not found.',
+                code: 'DRIVER_NOT_FOUND',
+            });
+            return null;
+        }
+
+        return {
+            role: 'driver',
+            uid,
+            id: Number(driver.id),
+        };
+    }
+
+    if (requestedRole === 'passenger') {
+        if (!passenger) {
+            res.status(404).json({
+                success: false,
+                message: 'Passenger account not found.',
+                code: 'PASSENGER_NOT_FOUND',
+            });
+            return null;
+        }
+
+        return {
+            role: 'passenger',
+            uid,
+        };
+    }
+
+    if (driver && passenger) {
+        res.status(409).json({
+            success: false,
+            message:
+                'This Firebase account belongs to both a driver and passenger. Send X-User-Role to identify the active account.',
+            code: 'USER_ROLE_AMBIGUOUS',
+        });
+        return null;
+    }
+
+    if (driver) {
+        return {
+            role: 'driver',
+            uid,
+            id: Number(driver.id),
+        };
+    }
+
+    if (passenger) {
+        return {
+            role: 'passenger',
+            uid,
+        };
+    }
+
+    res.status(404).json({
+        success: false,
+        message: 'Passenger or driver account not found.',
+        code: 'NOTIFICATION_USER_NOT_FOUND',
+    });
+
+    return null;
 };
 
-/*
-|--------------------------------------------------------------------------
-| Helper: normalise a route param
-|--------------------------------------------------------------------------
-*/
+/* ==========================================================================
+ * COMMON HELPERS
+ * ========================================================================== */
 
 const normaliseParam = (
     value: string | string[] | undefined,
@@ -152,23 +272,23 @@ const normaliseParam = (
     return Array.isArray(value) ? value[0] ?? '' : value;
 };
 
+const parsePage = (value: unknown): number => {
+    return Math.max(parseInt(String(value ?? '1'), 10) || 1, 1);
+};
+
+const parseLimit = (value: unknown): number => {
+    return Math.min(
+        Math.max(parseInt(String(value ?? '20'), 10) || 20, 1),
+        100,
+    );
+};
+
 /* ==========================================================================
  * FCM TOKEN REGISTRATION
  * ==========================================================================
  *
- * The Flutter app calls POST /api/notifications/register-token right
- * after every successful login (driver or passenger). The token is
- * stored in public.fcm_tokens, keyed by the Firebase UID so both roles
- * share the same table.
- *
- * Backend senders (rideRoutes.ts, passengerWalletRoutes.ts) already
- * look up tokens with:
- *
- *   SELECT token FROM public.fcm_tokens
- *   WHERE user_id = $1::text
- *   ORDER BY updated_at DESC NULLS LAST LIMIT 1
- *
- * so this endpoint must keep that contract.
+ * Shared by passenger and driver accounts.
+ * Tokens remain keyed by Firebase UID in public.fcm_tokens.
  * ========================================================================== */
 
 router.post(
@@ -202,8 +322,6 @@ router.post(
                     ? req.body.userId.trim()
                     : '';
 
-            // The authenticated UID and the body's userId must match.
-            // (Prevents registering a device for a different user.)
             if (userIdFromBody && userIdFromBody !== uid) {
                 return res.status(403).json({
                     success: false,
@@ -220,18 +338,6 @@ router.post(
                     code: 'TOKEN_MISSING',
                 });
             }
-
-            /*
-            |------------------------------------------------------------------
-            | Upsert: one row per (user_id, token).
-            |------------------------------------------------------------------
-            | Unique constraint expected:
-            |   UNIQUE (user_id, token)  OR  UNIQUE (token)
-            |
-            | The ON CONFLICT target is (token) — a device's FCM token is
-            | globally unique, so if a device changes users we simply
-            | overwrite the user_id.
-            */
 
             await pool.query(
                 `
@@ -251,15 +357,15 @@ router.post(
                 )
                 ON CONFLICT (token)
                 DO UPDATE SET
-                    user_id     = EXCLUDED.user_id,
+                    user_id = EXCLUDED.user_id,
                     device_type = EXCLUDED.device_type,
-                    updated_at  = NOW()
+                    updated_at = NOW()
                 `,
                 [uid, token, deviceType],
             );
 
             console.log(
-                `✅ FCM token registered for ${uid} (${deviceType})`
+                `FCM token registered for ${uid} (${deviceType})`,
             );
 
             return res.status(200).json({
@@ -268,13 +374,12 @@ router.post(
             });
         } catch (error: unknown) {
             console.error(
-                '❌ POST /notifications/register-token failed:',
+                'POST /notifications/register-token failed:',
                 error,
             );
 
             const dbError = error as {
                 code?: string;
-                message?: string;
                 detail?: string;
             };
 
@@ -289,7 +394,7 @@ router.post(
 );
 
 /* ==========================================================================
- * FCM TOKEN UNREGISTRATION (logout)
+ * FCM TOKEN UNREGISTRATION
  * ========================================================================== */
 
 router.post(
@@ -317,12 +422,11 @@ router.post(
                     `
                     DELETE FROM public.fcm_tokens
                     WHERE user_id = $1::text
-                      AND token   = $2::text
+                      AND token = $2::text
                     `,
                     [uid, token],
                 );
             } else {
-                // No token provided → clear all tokens for this user.
                 await pool.query(
                     `
                     DELETE FROM public.fcm_tokens
@@ -332,15 +436,13 @@ router.post(
                 );
             }
 
-            console.log(`🗑️ FCM token unregistered for ${uid}`);
-
             return res.status(200).json({
                 success: true,
                 message: 'FCM token unregistered.',
             });
         } catch (error: unknown) {
             console.error(
-                '❌ POST /notifications/unregister-token failed:',
+                'POST /notifications/unregister-token failed:',
                 error,
             );
 
@@ -352,134 +454,145 @@ router.post(
     },
 );
 
-/*
-|--------------------------------------------------------------------------
-| GET /api/notifications
-|--------------------------------------------------------------------------
-|
-| Query params:
-|   - page        (default 1)
-|   - limit       (default 20, max 100)
-|   - category    (optional)
-|   - unreadOnly  ('true' | 'false', default false)
-|
-| Response shape matches driver_notification_service.dart:
-|   {
-|     success: true,
-|     notifications: [...],
-|     pagination: { page, limit, total, pages },
-|     unreadCount: <int>
-|   }
-|
-|--------------------------------------------------------------------------
-*/
+/* ==========================================================================
+ * GET /api/notifications
+ * ==========================================================================
+ *
+ * Supports both:
+ *   Passenger -> public.alerts
+ *   Driver    -> public.driver_notifications
+ *
+ * Query parameters:
+ *   page
+ *   limit
+ *   category
+ *   unreadOnly
+ * ========================================================================== */
 
 router.get(
     '/',
     verifyFirebaseToken,
     async (req: AuthedRequest, res: Response) => {
         try {
-            const uid = req.decodedToken?.uid;
-            if (!uid) {
-                return res.status(401).json({
-                    success: false,
-                    message: 'Authenticated user not found.',
-                    code: 'AUTH_USER_MISSING',
-                });
-            }
+            const owner = await resolveNotificationOwner(req, res);
+            if (!owner) return;
 
-            const driverId = await resolveDriverId(uid);
-            if (driverId === null) {
-                return res.status(404).json({
-                    success: false,
-                    message: 'Driver not found.',
-                    code: 'DRIVER_NOT_FOUND',
-                });
-            }
-
-            const page = Math.max(
-                parseInt(String(req.query.page ?? '1'), 10) || 1,
-                1,
-            );
-
-            const limit = Math.min(
-                Math.max(
-                    parseInt(String(req.query.limit ?? '20'), 10) || 20,
-                    1,
-                ),
-                100,
-            );
-
+            const page = parsePage(req.query.page);
+            const limit = parseLimit(req.query.limit);
             const offset = (page - 1) * limit;
 
             const category =
                 typeof req.query.category === 'string' &&
-                    req.query.category.trim().length > 0
+                    req.query.category.trim()
                     ? req.query.category.trim()
                     : null;
 
             const unreadOnly =
                 String(req.query.unreadOnly ?? 'false') === 'true';
 
-            const where: string[] = ['driver_id = $1'];
-            const values: unknown[] = [driverId];
-            let idx = 2;
+            const values: unknown[] = [];
+            const conditions: string[] = [];
+            let index = 1;
+
+            if (owner.role === 'passenger') {
+                conditions.push(`user_id = $${index++}`);
+                values.push(owner.uid);
+            } else {
+                conditions.push(`driver_id = $${index++}`);
+                values.push(owner.id);
+            }
 
             if (category) {
-                where.push(`category = $${idx++}`);
+                conditions.push(`category = $${index++}`);
                 values.push(category);
             }
 
             if (unreadOnly) {
-                where.push(`is_read = FALSE`);
+                conditions.push('is_read = FALSE');
             }
 
-            const whereSql = `WHERE ${where.join(' AND ')}`;
+            const whereSql = `WHERE ${conditions.join(' AND ')}`;
 
-            const countRes = await pool.query(
+            const table =
+                owner.role === 'passenger'
+                    ? 'public.alerts'
+                    : 'public.driver_notifications';
+
+            const countResult = await pool.query(
                 `
                 SELECT
                     COUNT(*)::int AS total,
-                    COUNT(*) FILTER (WHERE is_read = FALSE)::int AS unread
-                FROM public.driver_notifications
+                    COUNT(*) FILTER (
+                        WHERE is_read = FALSE
+                    )::int AS unread
+                FROM ${table}
                 ${whereSql}
                 `,
                 values,
             );
 
-            const total: number = countRes.rows[0]?.total ?? 0;
-            const unreadCount: number =
-                countRes.rows[0]?.unread ?? 0;
-
-            const dataRes = await pool.query(
-                `
-                SELECT
-                    id,
-                    driver_id,
-                    type,
-                    category,
-                    title,
-                    message,
-                    priority,
-                    ride_id,
-                    transaction_id,
-                    withdrawal_id,
-                    target_screen,
-                    metadata,
-                    is_read,
-                    read_at,
-                    created_at
-                FROM public.driver_notifications
-                ${whereSql}
-                ORDER BY created_at DESC
-                LIMIT $${idx} OFFSET $${idx + 1}
-                `,
-                [...values, limit, offset],
+            const total = Number(countResult.rows[0]?.total ?? 0);
+            const unreadCount = Number(
+                countResult.rows[0]?.unread ?? 0,
             );
+
+            let dataResult;
+
+            if (owner.role === 'passenger') {
+                dataResult = await pool.query(
+                    `
+                    SELECT
+                        id,
+                        user_id,
+                        title,
+                        body,
+                        body AS message,
+                        category,
+                        category AS type,
+                        priority,
+                        is_read,
+                        target_screen,
+                        metadata,
+                        created_at
+                    FROM public.alerts
+                    ${whereSql}
+                    ORDER BY created_at DESC
+                    LIMIT $${index} OFFSET $${index + 1}
+                    `,
+                    [...values, limit, offset],
+                );
+            } else {
+                dataResult = await pool.query(
+                    `
+                    SELECT
+                        id,
+                        driver_id,
+                        type,
+                        category,
+                        title,
+                        message,
+                        priority,
+                        ride_id,
+                        transaction_id,
+                        withdrawal_id,
+                        target_screen,
+                        metadata,
+                        is_read,
+                        read_at,
+                        created_at
+                    FROM public.driver_notifications
+                    ${whereSql}
+                    ORDER BY created_at DESC
+                    LIMIT $${index} OFFSET $${index + 1}
+                    `,
+                    [...values, limit, offset],
+                );
+            }
 
             return res.status(200).json({
                 success: true,
-                notifications: dataRes.rows,
+                role: owner.role,
+                notifications: dataResult.rows,
                 pagination: {
                     page,
                     limit,
@@ -489,10 +602,7 @@ router.get(
                 unreadCount,
             });
         } catch (error: unknown) {
-            console.error(
-                '❌ GET /notifications failed:',
-                error,
-            );
+            console.error('GET /notifications failed:', error);
 
             return res.status(500).json({
                 success: false,
@@ -503,106 +613,97 @@ router.get(
     },
 );
 
-/*
-|--------------------------------------------------------------------------
-| GET /api/notifications/unread-count
-|--------------------------------------------------------------------------
-|
-| IMPORTANT: declared BEFORE any '/:id' route.
-|
-*/
+/* ==========================================================================
+ * GET /api/notifications/unread-count
+ * ========================================================================== */
 
 router.get(
     '/unread-count',
     verifyFirebaseToken,
     async (req: AuthedRequest, res: Response) => {
         try {
-            const uid = req.decodedToken?.uid;
-            if (!uid) {
-                return res.status(401).json({
-                    success: false,
-                    message: 'Authenticated user not found.',
-                    code: 'AUTH_USER_MISSING',
-                });
-            }
+            const owner = await resolveNotificationOwner(req, res);
+            if (!owner) return;
 
-            const driverId = await resolveDriverId(uid);
-            if (driverId === null) {
-                return res.status(404).json({
-                    success: false,
-                    message: 'Driver not found.',
-                    code: 'DRIVER_NOT_FOUND',
-                });
-            }
+            let result;
 
-            const r = await pool.query(
-                `
-                SELECT COUNT(*)::int AS c
-                FROM public.driver_notifications
-                WHERE driver_id = $1
-                  AND is_read = FALSE
-                `,
-                [driverId],
-            );
+            if (owner.role === 'passenger') {
+                result = await pool.query(
+                    `
+                    SELECT COUNT(*)::int AS count
+                    FROM public.alerts
+                    WHERE user_id = $1
+                      AND is_read = FALSE
+                    `,
+                    [owner.uid],
+                );
+            } else {
+                result = await pool.query(
+                    `
+                    SELECT COUNT(*)::int AS count
+                    FROM public.driver_notifications
+                    WHERE driver_id = $1
+                      AND is_read = FALSE
+                    `,
+                    [owner.id],
+                );
+            }
 
             return res.status(200).json({
                 success: true,
-                unreadCount: r.rows[0]?.c ?? 0,
+                role: owner.role,
+                unreadCount: Number(result.rows[0]?.count ?? 0),
             });
         } catch (error: unknown) {
             console.error(
-                '❌ GET /notifications/unread-count failed:',
+                'GET /notifications/unread-count failed:',
                 error,
             );
 
-            return res.status(200).json({
-                success: true,
-                unreadCount: 0,
+            return res.status(500).json({
+                success: false,
+                message: 'Failed to get unread notification count.',
+                code: 'UNREAD_COUNT_FAILED',
             });
         }
     },
 );
 
-/*
-|--------------------------------------------------------------------------
-| PATCH /api/notifications/read-all
-|--------------------------------------------------------------------------
-*/
+/* ==========================================================================
+ * PATCH /api/notifications/read-all
+ * ========================================================================== */
 
 router.patch(
     '/read-all',
     verifyFirebaseToken,
     async (req: AuthedRequest, res: Response) => {
         try {
-            const uid = req.decodedToken?.uid;
-            if (!uid) {
-                return res.status(401).json({
-                    success: false,
-                    message: 'Authenticated user not found.',
-                    code: 'AUTH_USER_MISSING',
-                });
-            }
+            const owner = await resolveNotificationOwner(req, res);
+            if (!owner) return;
 
-            const driverId = await resolveDriverId(uid);
-            if (driverId === null) {
-                return res.status(404).json({
-                    success: false,
-                    message: 'Driver not found.',
-                    code: 'DRIVER_NOT_FOUND',
-                });
+            if (owner.role === 'passenger') {
+                await pool.query(
+                    `
+                    UPDATE public.alerts
+                    SET is_read = TRUE
+                    WHERE user_id = $1
+                      AND is_read = FALSE
+                    `,
+                    [owner.uid],
+                );
+            } else {
+                await pool.query(
+                    `
+                    UPDATE public.driver_notifications
+                    SET
+                        is_read = TRUE,
+                        read_at = NOW()
+                    WHERE driver_id = $1
+                      AND is_read = FALSE
+                    `,
+                    [owner.id],
+                );
             }
-
-            await pool.query(
-                `
-                UPDATE public.driver_notifications
-                SET
-                    is_read = TRUE,
-                    read_at = NOW()
-                WHERE driver_id = $1
-                  AND is_read = FALSE
-                `,
-                [driverId],
-            );
 
             return res.status(200).json({
                 success: true,
@@ -610,7 +711,7 @@ router.patch(
             });
         } catch (error: unknown) {
             console.error(
-                '❌ PATCH /notifications/read-all failed:',
+                'PATCH /notifications/read-all failed:',
                 error,
             );
 
@@ -623,36 +724,20 @@ router.patch(
     },
 );
 
-/*
-|--------------------------------------------------------------------------
-| PATCH /api/notifications/:id/read
-|--------------------------------------------------------------------------
-*/
+/* ==========================================================================
+ * PATCH /api/notifications/:id/read
+ * ========================================================================== */
 
 router.patch(
     '/:id/read',
     verifyFirebaseToken,
     async (req: AuthedRequest, res: Response) => {
         try {
-            const uid = req.decodedToken?.uid;
-            if (!uid) {
-                return res.status(401).json({
-                    success: false,
-                    message: 'Authenticated user not found.',
-                    code: 'AUTH_USER_MISSING',
-                });
-            }
-
-            const driverId = await resolveDriverId(uid);
-            if (driverId === null) {
-                return res.status(404).json({
-                    success: false,
-                    message: 'Driver not found.',
-                    code: 'DRIVER_NOT_FOUND',
-                });
-            }
+            const owner = await resolveNotificationOwner(req, res);
+            if (!owner) return;
 
             const id = normaliseParam(req.params.id);
+
             if (!/^\d+$/.test(id)) {
                 return res.status(400).json({
                     success: false,
@@ -661,20 +746,35 @@ router.patch(
                 });
             }
 
-            const r = await pool.query(
-                `
-                UPDATE public.driver_notifications
-                SET
-                    is_read = TRUE,
-                    read_at = NOW()
-                WHERE id = $1
-                  AND driver_id = $2
-                RETURNING id
-                `,
-                [id, driverId],
-            );
+            let result;
 
-            if (r.rows.length === 0) {
+            if (owner.role === 'passenger') {
+                result = await pool.query(
+                    `
+                    UPDATE public.alerts
+                    SET is_read = TRUE
+                    WHERE id = $1
+                      AND user_id = $2
+                    RETURNING id
+                    `,
+                    [id, owner.uid],
+                );
+            } else {
+                result = await pool.query(
+                    `
+                    UPDATE public.driver_notifications
+                    SET
+                        is_read = TRUE,
+                        read_at = NOW()
+                    WHERE id = $1
+                      AND driver_id = $2
+                    RETURNING id
+                    `,
+                    [id, owner.id],
+                );
+            }
+
+            if (result.rows.length === 0) {
                 return res.status(404).json({
                     success: false,
                     message: 'Notification not found.',
@@ -688,7 +788,7 @@ router.patch(
             });
         } catch (error: unknown) {
             console.error(
-                '❌ PATCH /notifications/:id/read failed:',
+                'PATCH /notifications/:id/read failed:',
                 error,
             );
 
@@ -701,36 +801,31 @@ router.patch(
     },
 );
 
-/*
-|--------------------------------------------------------------------------
-| DELETE /api/notifications/:id
-|--------------------------------------------------------------------------
-*/
+/* ==========================================================================
+ * DELETE /api/notifications/:id
+ * ==========================================================================
+ *
+ * Passenger:
+ *   DELETE FROM public.alerts
+ *   WHERE id = $1 AND user_id = Firebase UID
+ *
+ * Driver:
+ *   DELETE FROM public.driver_notifications
+ *   WHERE id = $1 AND driver_id = numeric driver ID
+ *
+ * A user cannot delete another user's notification.
+ * ========================================================================== */
 
 router.delete(
     '/:id',
     verifyFirebaseToken,
     async (req: AuthedRequest, res: Response) => {
         try {
-            const uid = req.decodedToken?.uid;
-            if (!uid) {
-                return res.status(401).json({
-                    success: false,
-                    message: 'Authenticated user not found.',
-                    code: 'AUTH_USER_MISSING',
-                });
-            }
-
-            const driverId = await resolveDriverId(uid);
-            if (driverId === null) {
-                return res.status(404).json({
-                    success: false,
-                    message: 'Driver not found.',
-                    code: 'DRIVER_NOT_FOUND',
-                });
-            }
+            const owner = await resolveNotificationOwner(req, res);
+            if (!owner) return;
 
             const id = normaliseParam(req.params.id);
+
             if (!/^\d+$/.test(id)) {
                 return res.status(400).json({
                     success: false,
@@ -739,17 +834,31 @@ router.delete(
                 });
             }
 
-            const r = await pool.query(
-                `
-                DELETE FROM public.driver_notifications
-                WHERE id = $1
-                  AND driver_id = $2
-                RETURNING id
-                `,
-                [id, driverId],
-            );
+            let result;
 
-            if (r.rows.length === 0) {
+            if (owner.role === 'passenger') {
+                result = await pool.query(
+                    `
+                    DELETE FROM public.alerts
+                    WHERE id = $1
+                      AND user_id = $2
+                    RETURNING id
+                    `,
+                    [id, owner.uid],
+                );
+            } else {
+                result = await pool.query(
+                    `
+                    DELETE FROM public.driver_notifications
+                    WHERE id = $1
+                      AND driver_id = $2
+                    RETURNING id
+                    `,
+                    [id, owner.id],
+                );
+            }
+
+            if (result.rows.length === 0) {
                 return res.status(404).json({
                     success: false,
                     message: 'Notification not found.',
@@ -760,10 +869,11 @@ router.delete(
             return res.status(200).json({
                 success: true,
                 message: 'Notification deleted.',
+                deletedId: result.rows[0].id,
             });
         } catch (error: unknown) {
             console.error(
-                '❌ DELETE /notifications/:id failed:',
+                'DELETE /notifications/:id failed:',
                 error,
             );
 
@@ -776,50 +886,51 @@ router.delete(
     },
 );
 
-/*
-|--------------------------------------------------------------------------
-| DELETE /api/notifications   (clear all)
-|--------------------------------------------------------------------------
-*/
+/* ==========================================================================
+ * DELETE /api/notifications
+ * ==========================================================================
+ *
+ * Clears only the authenticated user's notifications.
+ * ========================================================================== */
 
 router.delete(
     '/',
     verifyFirebaseToken,
     async (req: AuthedRequest, res: Response) => {
         try {
-            const uid = req.decodedToken?.uid;
-            if (!uid) {
-                return res.status(401).json({
-                    success: false,
-                    message: 'Authenticated user not found.',
-                    code: 'AUTH_USER_MISSING',
-                });
-            }
+            const owner = await resolveNotificationOwner(req, res);
+            if (!owner) return;
 
-            const driverId = await resolveDriverId(uid);
-            if (driverId === null) {
-                return res.status(404).json({
-                    success: false,
-                    message: 'Driver not found.',
-                    code: 'DRIVER_NOT_FOUND',
-                });
-            }
+            let result;
 
-            await pool.query(
-                `
-                DELETE FROM public.driver_notifications
-                WHERE driver_id = $1
-                `,
-                [driverId],
-            );
+            if (owner.role === 'passenger') {
+                result = await pool.query(
+                    `
+                    DELETE FROM public.alerts
+                    WHERE user_id = $1
+                    RETURNING id
+                    `,
+                    [owner.uid],
+                );
+            } else {
+                result = await pool.query(
+                    `
+                    DELETE FROM public.driver_notifications
+                    WHERE driver_id = $1
+                    RETURNING id
+                    `,
+                    [owner.id],
+                );
+            }
 
             return res.status(200).json({
                 success: true,
                 message: 'All notifications cleared.',
+                deletedCount: result.rowCount ?? result.rows.length,
             });
         } catch (error: unknown) {
             console.error(
-                '❌ DELETE /notifications failed:',
+                'DELETE /notifications failed:',
                 error,
             );
 
