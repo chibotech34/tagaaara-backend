@@ -1112,7 +1112,11 @@ router.get(
                     ON p.id = r.passenger_id
 
                 WHERE r.driver_id = $1
-                  AND r.status IN ('accepted', 'arrived', 'started')
+                  AND LOWER(TRIM(COALESCE(r.status, ''))) IN (
+                      'accepted',
+                      'arrived',
+                      'started'
+                  )
 
                 ORDER BY r.requested_at DESC
                 LIMIT 1
@@ -2378,8 +2382,8 @@ router.post(
              * previously cancelled rides.
              */
             if (
-                ['completed', 'cancelled'].includes(
-                    String(ride.status).toLowerCase(),
+                ['completed', 'cancelled', 'canceled'].includes(
+                    String(ride.status ?? '').trim().toLowerCase(),
                 )
             ) {
                 await client.query('ROLLBACK');
@@ -2401,7 +2405,11 @@ router.post(
                 UPDATE public.rides
                 SET status = 'cancelled'
                 WHERE id = $1
-                  AND LOWER(status) NOT IN ('completed', 'cancelled')
+                  AND LOWER(TRIM(COALESCE(status, ''))) NOT IN (
+                      'completed',
+                      'cancelled',
+                      'canceled'
+                  )
                 RETURNING id, status
                 `,
                 [rideId],
